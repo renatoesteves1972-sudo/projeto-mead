@@ -1,5 +1,7 @@
-# versão 7.52 — 26/11/2026
-# v7.52: reforça bloco comercial (experiência, qualidade, equipe, atendimento, negociação, entrega e satisfação), variedade entre páginas e qualidade informativa; mantém geração integral em uma chamada Ollama.
+# versão 7.62 — 27/11/2026
+# v7.62: gera títulos com Qwen2.5:3b em etapa rápida; restaura Qwen3.5:4b para os 15 parágrafos; nomes DOCX em slug.
+# v7.59: orienta voz comercial natural em primeira pessoa plural e exige conferência dos 5 títulos + 15 parágrafos após releitura do JSON gravado.
+# Base v7.58: painel de progresso e assistente Ollama restaurados.
 # Gravação JSON preservada; limpeza dos campos legados (hash/origem) fica para a etapa seguinte.
 # v7.44: cronômetro reiniciado por tema e atualizado na linha de status até o fim do processamento.
 # v7.41: corrige seleção multilíngue, subtítulo independente, B1 institucional controlado e DOCX do bloco 2; remove CTA fixa.
@@ -67,6 +69,16 @@ ARQUIVO_PROGRESSO = r"C:\Python\gerador-conteudo\banco\progresso.json"
 
 # Modelo único utilizado em todas as etapas de IA do gerador.
 MODELO_OLLAMA = "qwen3.5:4b"
+
+def normalizar_nome_arquivo_keyword(valor):
+    """Slug único para arquivos derivados da palavra-chave: minúsculas, sem acentos e com hífens."""
+    import unicodedata
+    texto = unicodedata.normalize("NFKD", str(valor or ""))
+    texto = "".join(ch for ch in texto if not unicodedata.combining(ch))
+    texto = texto.lower().strip()
+    texto = re.sub(r"[^a-z0-9]+", "-", texto)
+    return re.sub(r"-+", "-", texto).strip("-") or "documento"
+
 
 
 # ============================================================
@@ -18905,7 +18917,7 @@ bullets, enumerações, subtítulos ou tópicos dentro dos parágrafos SEO.
 Quando houver tipos ou variantes de equipamento, não misturar categorias distintas;
 no caso de bombas, separar centrífuga geral, sanitária, submersível e autoaspirante,
 sem transferir características de uma para outra.
-Use voz em primeira pessoa do plural somente quando representar o prestador/empresa e houver evidência para isso.
+Nos parágrafos comerciais, prefira naturalmente a voz da própria empresa em primeira pessoa do plural quando isso couber ao contexto, usando construções variadas como “trabalhamos com”, “podemos orientar”, “oferecemos”, “nossa atuação” ou equivalentes. A primeira pessoa pode aparecer no início, no meio ou no final; não repita aberturas nem force expressões prontas. Não invente experiência, equipe, estrutura, serviços, condições comerciais ou qualquer fato não autorizado pelo MEAD.
 Não invente especificações, aplicações, materiais, serviços, empresas, marcas, preços, certificações, garantias, disponibilidade ou promessas.
 No bloco 1, conteúdo comercial precisa se referir explicitamente à expressão-chave da página,
 ser variado entre páginas e estar sustentado pelo patrimônio; não usar CTA genérico como
@@ -19889,6 +19901,103 @@ def gerar_conteudo_completo(
         print("❌ MEAD COMPLETO NÃO ESTÁ CARREGADO; geração interrompida.")
         return None
 
+    # ============================================================
+    # ETAPA RÁPIDA — CINCO TÍTULOS COM QWEN2.5:3B
+    # O modelo principal e suas opções não são alterados.
+    # ============================================================
+    inicio_titulos = time.time()
+    modelo_titulos = "qwen2.5:3b"
+    prompt_titulos = f"""
+Você é um editor-chefe que planeja os títulos de uma página SEO com cinco blocos.
+
+TEMA / PALAVRA-CHAVE EXATA: {palavra_chave_redacao}
+
+Crie exatamente cinco títulos, um para cada bloco. Cada título deve ser uma frase editorial curta, forte e natural, com impacto informativo — não um rótulo de assunto, não uma lista de palavras e não uma fórmula genérica.
+
+REGRAS OBRIGATÓRIAS:
+1. É PROIBIDO usar dois-pontos (:) em qualquer título. Não use o caractere nem como separador.
+2. Cada título deve conter literalmente uma única vez a expressão exata "{palavra_chave_redacao}", preservando maiúsculas, acentos, espaços e ordem das palavras.
+3. Escreva como uma frase de impacto que desperte interesse por uma informação concreta, sem sensacionalismo, exagero ou promessa.
+4. NÃO coloque a palavra-chave obrigatoriamente no início. Varie deliberadamente sua posição: em alguns títulos ela pode aparecer no começo, em outros no meio ou no final, sempre integrada naturalmente à frase. É proibido fazer os cinco títulos começarem pela palavra-chave.
+5. Os cinco títulos devem ter construções e aberturas diferentes entre si. Varie a estrutura sintática, por exemplo: pergunta específica, situação de uso, critério de escolha, explicação de funcionamento ou consequência prática. Não repita moldes como "Benefícios e aplicações", "Preços e contratos" ou "Como funciona" automaticamente.
+6. Cada título precisa anunciar exatamente o assunto que será explicado nos três parágrafos do respectivo bloco. Não prometa no título um assunto que não será desenvolvido.
+7. Planeje uma progressão coerente para a página: bloco 1 comercial e apresentação pertinente ao tema; bloco 2 fundamentos e funcionamento; bloco 3 usos e aplicações; bloco 4 critérios de avaliação, escolha ou utilização; bloco 5 cuidados, limitações ou orientação final. Adapte a sequência ao significado real do tema, sem forçar assuntos inadequados.
+8. Não invente normas, preços, contratos, serviços, características, dados, garantias ou promessas. Só use esses assuntos quando forem pertinentes e sustentados pelo MEAD ou por conhecimento geral seguro.
+9. Evite títulos vagos como "Tudo sobre...", "Conheça..." ou "Saiba mais...". Prefira uma afirmação ou pergunta específica que represente o conteúdo real do bloco.
+10. Não use aspas, numeração, rótulos como "Bloco 1" nem pontuação de dois-pontos.
+
+MEAD — regras e limites editoriais:
+{mead_completo_ollama[:12000]}
+
+Faça a correspondência mental entre cada título e os três parágrafos que ele deverá orientar. Retorne somente JSON válido neste formato: {{"titulos":["título do bloco 1","título do bloco 2","título do bloco 3","título do bloco 4","título do bloco 5"]}}
+""".strip()
+    titulos_planejados = []
+    try:
+        print(f"OLLAMA — TÍTULOS | MODELO: {modelo_titulos} | início")
+        _resp_titulos = requests.post(
+            "http://localhost:11434/api/generate",
+            json={
+                "model": modelo_titulos,
+                "prompt": prompt_titulos,
+                "stream": False,
+                "format": "json",
+                "think": False,
+                "keep_alive": "10m",
+                "options": {
+                    "num_predict": 420,
+                    "num_ctx": 4096,
+                    "temperature": 0.2,
+                    "top_p": 0.85,
+                    "repeat_penalty": 1.05
+                }
+            },
+            timeout=(15, 240)
+        )
+        _resp_titulos.raise_for_status()
+        _dados_titulos = _resp_titulos.json()
+        _texto_titulos = str(_dados_titulos.get("response", "") or "").strip()
+        try:
+            _obj_titulos = json.loads(_texto_titulos)
+        except Exception:
+            _m_titulos = re.search(r"\{.*\}", _texto_titulos, flags=re.S)
+            _obj_titulos = json.loads(_m_titulos.group(0)) if _m_titulos else {}
+        _lista_titulos = _obj_titulos.get("titulos", []) if isinstance(_obj_titulos, dict) else []
+        if isinstance(_lista_titulos, list):
+            titulos_planejados = [re.sub(r"\s+", " ", str(x)).strip(" \t\r\n:;.-") for x in _lista_titulos[:5]]
+    except Exception as _erro_titulos:
+        print("⚠️ FALHA NA GERAÇÃO RÁPIDA DOS TÍTULOS:", repr(_erro_titulos))
+
+    # Garantia estrutural: cinco frases editoriais, sem dois-pontos,
+    # cada uma contendo a palavra-chave literal exatamente uma vez.
+    _fallback_titulos = [
+        f"Entenda o que orienta a contratação de {palavra_chave_redacao}",
+        f"O funcionamento de {palavra_chave_redacao} define sua aplicação",
+        f"A aplicação de {palavra_chave_redacao} depende das condições de uso",
+        f"Escolher {palavra_chave_redacao} exige avaliar a necessidade da obra",
+        f"Os cuidados certos ampliam o aproveitamento de {palavra_chave_redacao}"
+    ]
+    titulos_finais_planejados = []
+    for _i in range(5):
+        _t = titulos_planejados[_i] if _i < len(titulos_planejados) else ""
+        _motivos_invalidade = []
+        if not _t:
+            _motivos_invalidade.append("vazio")
+        if _t.count(palavra_chave_redacao) != 1:
+            _motivos_invalidade.append("palavra-chave ausente ou repetida")
+        if ":" in _t:
+            _motivos_invalidade.append("contém dois-pontos")
+        if len(_t) > 105:
+            _motivos_invalidade.append("título excessivamente longo")
+        if _motivos_invalidade:
+            _t = _fallback_titulos[_i]
+            print(f"⚠️ TÍTULO {_i+1}: fallback aplicado ({', '.join(_motivos_invalidade)}).")
+        titulos_finais_planejados.append(_t)
+    titulos_planejados = titulos_finais_planejados
+    plano_titulos_prompt = "\n".join(f"BLOCO_{i+1}: {t}" for i, t in enumerate(titulos_planejados))
+    print("TÍTULOS QWEN2.5:3B:", round(time.time() - inicio_titulos, 2), "s | 5/5 títulos preparados")
+    for _i, _t in enumerate(titulos_planejados, 1):
+        print(f"TÍTULO PLANEJADO BLOCO {_i}: {_t}")
+
     prompt_pagina_unica = f"""
 Você é o redator e planejador editorial do método MEAD.
 Sua tarefa é criar uma página completa, coerente e tecnicamente responsável,
@@ -19904,7 +20013,7 @@ AUTONOMIA DE PLANEJAMENTO — RESPONSABILIDADE DO OLLAMA:
 3. Antes de redigir, defina internamente a função editorial específica de cada um dos cinco blocos, considerando o assunto real da palavra-chave e as regras MEAD.
 4. Distribua os assuntos entre os cinco blocos em uma sequência lógica. Cada bloco deve avançar a página e abordar um conjunto próprio de ideias.
 5. Planeje os três parágrafos de cada bloco para acrescentarem informações diferentes. Não repita a mesma explicação com outras palavras nem transfira o mesmo assunto de um bloco para outro.
-6. Só depois desse planejamento, escreva os quinze parágrafos e crie títulos específicos que representem o conteúdo efetivamente escrito.
+6. Use os cinco títulos definidos na etapa rápida, sem alterá-los; escreva os três parágrafos de cada bloco para desenvolver exatamente o assunto anunciado. Os títulos são frases editoriais de impacto informativo, não rótulos. É proibido inserir dois-pontos (:) nos títulos; preserve-os exatamente como recebidos.
 7. Não apresente o planejamento interno. Entregue diretamente a página pronta no formato solicitado.
 
 REGRAS EDITORIAIS E DE FIDELIDADE:
@@ -19921,7 +20030,7 @@ REGRAS EDITORIAIS E DE FIDELIDADE:
   P2 — PRODUTOS, QUALIDADE E PROFISSIONAIS: valorize a importância de produtos adequados, qualidade, procedência, critérios de escolha e participação de profissionais preparados. Só atribua qualidade comprovada, equipe capacitada, especializações, certificações, controle próprio ou características específicas à empresa quando houver confirmação no MEAD. Sem confirmação, apresente esses pontos como critérios que o cliente deve considerar e como assuntos que podem ser esclarecidos durante a consulta.
   P3 — ATENDIMENTO, NEGOCIAÇÃO, ENTREGA E SATISFAÇÃO: trate de atendimento atencioso, esclarecimento de dúvidas, consulta comercial, negociação, possibilidade de pagamento, opções de entrega, transporte, retirada e logística, conforme aplicável ao tema. Quando condições de pagamento ou entrega não estiverem informadas, convide o leitor a consultar as opções disponíveis; não afirme parcelamento, frete grátis, entrega nacional, transporte próprio, prazo ou disponibilidade. Relacione a clareza da negociação, o atendimento adequado e o acompanhamento da compra à busca pela satisfação do cliente, sem garantir satisfação ou resultados.
 - A SATISFAÇÃO DO CLIENTE deve aparecer como princípio de relacionamento e objetivo de atendimento, não como promessa garantida, depoimento inventado ou alegação de índice de satisfação.
-- A voz institucional pode ser usada com naturalidade, mas NÃO comece obrigatoriamente os parágrafos com “Nossa empresa”, “Nossa equipe” ou “Nosso atendimento”. Alterne pontos de entrada, sujeitos, ordem das frases e construções. Não use o mesmo molde comercial em todas as páginas. A variação deve acontecer naturalmente na escrita, sem criar frases artificiais nem depender de um histórico complexo.
+- VOZ COMERCIAL DA EMPRESA: nos parágrafos comerciais, fale naturalmente como a própria empresa, preferindo a primeira pessoa do plural quando adequada ao contexto. Use construções variadas como “trabalhamos com”, “podemos ajudar”, “oferecemos”, “nossa atuação”, “estamos à disposição” e equivalentes, sem obrigação de usar essas expressões. A primeira pessoa pode aparecer no início, no meio ou no final do parágrafo. Não comece todos os textos com “Nossa empresa”, “Contamos com” ou outra fórmula; varie a sintaxe e não force a primeira pessoa quando prejudicar a fluidez. Não invente experiência, equipe, estrutura, serviços, condições comerciais, disponibilidade ou qualquer fato não confirmado pelo MEAD.
 - Nunca invente fabricação, venda, fornecimento, instalação, manutenção, estoque, assistência, especialização, certificações, anos de atuação, estrutura, disponibilidade, serviços, preços, condições de pagamento, modalidades de entrega ou resultados. Se um dado não estiver confirmado, formule como possibilidade de consulta ou como critério de avaliação do comprador, nunca como oferta já existente.
 - Não use o bloco comercial para inserir explicações técnicas genéricas sobre o produto. A informação técnica deve ficar nos blocos 2 a 5.
 - NOS BLOCOS 2 A 5, produza conteúdo informativo de alta utilidade, específico para o significado real do tema. Explique características, funcionamento, materiais, critérios de escolha, usos, cuidados, limitações ou manutenção somente quando forem pertinentes à categoria e sustentáveis por conhecimento geral consolidado ou pelo MEAD. Não force todos esses assuntos em qualquer produto: selecione os que realmente fazem sentido.
@@ -19941,13 +20050,17 @@ REGRAS EDITORIAIS E DE FIDELIDADE:
 - Faça uma revisão silenciosa antes de responder: confirme pertinência de cada afirmação ao tema, ausência de invenções, funções diferentes entre os parágrafos, progressão dos blocos e keyword única por parágrafo. Reescreva trechos genéricos ou especulativos antes de entregar.
 - Cada parágrafo deve ser compreensível por si, sem referências vagas a algo que teria sido dito anteriormente.
 - Em cada um dos quinze parágrafos, inclua a expressão exata "{palavra_chave_redacao}" uma única vez, preservando integralmente capitalização, acentuação e composição. Não altere a expressão para ajustar a gramática; construa a frase ao redor dela.
-- A palavra-chave não deve aparecer nos títulos, subtítulos ou títulos dos blocos.
-- Crie um título próprio para cada bloco, derivado dos assuntos realmente desenvolvidos nele. Não use títulos genéricos nem uma sequência fixa de títulos.
+- Use literalmente os cinco títulos fornecidos na seção TÍTULOS DEFINIDOS, sem alterar nenhuma palavra.
+- Desenvolva em cada bloco os assuntos anunciados pelo respectivo título; os três parágrafos devem sustentar e aprofundar esse título, sem desvio temático.
 - Crie também um subtítulo editorial curto para a página, sem repetir o H1 nem a palavra-chave.
 - Os cinco blocos devem formar uma única página com progressão lógica, mas cada um deve ter identidade editorial própria.
 - Nos parágrafos, escreva somente prosa corrida: não use listas, tabelas, fichas técnicas, bullets ou enumerações internas.
 
 TÍTULO PRINCIPAL (H1): {tema_titulo_exibicao}
+
+TÍTULOS DEFINIDOS NA ETAPA ANTERIOR (USE-OS LITERALMENTE, UM EM CADA BLOCO):
+{plano_titulos_prompt}
+Não invente outros títulos nem altere os títulos fornecidos. Cada título deve permanecer coerente com os três parágrafos do respectivo bloco.
 
 MEAD COMPLETO — REGRAS, VALIDAÇÕES E RESTRIÇÕES:
 {mead_completo_ollama}
@@ -20184,6 +20297,9 @@ Repita exatamente a mesma estrutura para BLOCO_2, BLOCO_3, BLOCO_4 e BLOCO_5. Em
 
         titulo_match = re.search(r"\[TITULO_BLOCO\](.*?)\[/TITULO_BLOCO\]", trecho, flags=re.I | re.S)
         titulo_bloco = re.sub(r"\s+", " ", titulo_match.group(1)).strip(" \t\r\n:;.-") if titulo_match else ""
+        # O título aprovado na etapa rápida é a referência oficial do bloco.
+        if len(titulos_planejados) >= numero_bloco:
+            titulo_bloco = titulos_planejados[numero_bloco - 1]
         if numero_bloco == 1:
             subtitulo_match = re.search(r"\[SUBTITULO_PAGINA\](.*?)\[/SUBTITULO_PAGINA\]", trecho, flags=re.I | re.S)
             if subtitulo_match:
@@ -21412,6 +21528,10 @@ Repita exatamente a mesma estrutura para BLOCO_2, BLOCO_3, BLOCO_4 e BLOCO_5. Em
     if resultado_salvamento is not True:
         print("❌ FALHA AO SALVAR A PÁGINA NO BANCO.")
         return None
+
+    # salvar_banco só retorna True após reler o conteudo.json do disco e
+    # confirmar os cinco títulos e os quinze parágrafos não vazios.
+    print("AUDITORIA FINAL DO JSON: 5/5 títulos e 15/15 parágrafos confirmados; palavra-chave exata uma vez em cada um dos 5 títulos.")
 
     # A cópia de recuperação só é removida depois que salvar_banco
     # confirmou a gravação e a leitura de conferência no disco.
@@ -26276,12 +26396,37 @@ def salvar_banco(
                 if not isinstance(bloco_validacao, dict):
                     erros_json.append(f"{chave_bloco} ausente ou inválido")
                     continue
+                titulo_validacao = str(bloco_validacao.get("titulo", "") or "").strip()
+                if not titulo_validacao:
+                    erros_json.append(f"{chave_bloco}: título ausente")
                 info_validacao = bloco_validacao.get("informacoes_relevantes", [])
                 if not isinstance(info_validacao, list):
                     erros_json.append(f"{chave_bloco}: campo legado informacoes_relevantes inválido")
                 para_validacao = bloco_validacao.get("paragrafos_ollama", [])
                 if not isinstance(para_validacao, list) or len(para_validacao) != 3 or any(not str(x or "").strip() for x in para_validacao[:3]):
                     erros_json.append(f"{chave_bloco}: esperado 3 parágrafos Ollama não vazios")
+
+            palavra_titulos = str(tema_original or tema or "").strip()
+            titulos_com_keyword = 0
+            titulos_com_estrutura_valida = 0
+            titulos_inicios_keyword = 0
+            if palavra_titulos:
+                for numero in range(1, 6):
+                    bloco_titulo = pagina_final.get(f"bloco_{numero}", {})
+                    titulo_texto = str(bloco_titulo.get("titulo", "") or "").strip() if isinstance(bloco_titulo, dict) else ""
+                    ocorrencias_keyword = contar_palavra_chave_literal(titulo_texto, palavra_titulos)
+                    if ocorrencias_keyword == 1:
+                        titulos_com_keyword += 1
+                    if ":" not in titulo_texto and ocorrencias_keyword == 1:
+                        titulos_com_estrutura_valida += 1
+                    if titulo_texto.casefold().startswith(palavra_titulos.casefold()):
+                        titulos_inicios_keyword += 1
+            if titulos_com_keyword != 5:
+                erros_json.append(f"A palavra-chave exata '{palavra_titulos}' deve aparecer exatamente uma vez em cada título; situação atual: {titulos_com_keyword}/5 títulos válidos.")
+            if titulos_com_estrutura_valida != 5:
+                erros_json.append("Todos os cinco títulos devem conter a palavra-chave exata uma vez e não podem usar dois-pontos.")
+            if titulos_inicios_keyword == 5:
+                erros_json.append("Os cinco títulos não podem começar todos pela palavra-chave; varie a posição da expressão nas frases.")
 
         if erros_json:
             print("\n❌ JSON NÃO GRAVADO — ESTRUTURA INCOMPLETA")
@@ -26328,12 +26473,36 @@ def salvar_banco(
                 if not isinstance(bloco_gravado, dict):
                     erros_pos_gravacao.append(f"{chave_bloco} não foi gravado")
                     continue
+                titulo_gravado = str(bloco_gravado.get("titulo", "") or "").strip()
+                if not titulo_gravado:
+                    erros_pos_gravacao.append(f"{chave_bloco}: título não foi gravado")
                 info_gravada = bloco_gravado.get("informacoes_relevantes", [])
                 para_gravados = bloco_gravado.get("paragrafos_ollama", [])
                 if not isinstance(info_gravada, list):
                     erros_pos_gravacao.append(f"{chave_bloco}: campo legado informacoes_relevantes inválido")
                 if not isinstance(para_gravados, list) or len(para_gravados) != 3 or any(not str(x or "").strip() for x in para_gravados[:3]):
                     erros_pos_gravacao.append(f"{chave_bloco}: parágrafos incompletos")
+
+            palavra_titulos_gravada = str(tema_original or tema or "").strip()
+            titulos_com_keyword_gravados = 0
+            titulos_com_dois_pontos_gravados = 0
+            titulos_inicio_keyword_gravados = 0
+            if palavra_titulos_gravada:
+                for numero in range(1, 6):
+                    bloco_titulo_gravado = pagina_gravada.get(f"bloco_{numero}", {})
+                    titulo_texto_gravado = str(bloco_titulo_gravado.get("titulo", "") or "").strip() if isinstance(bloco_titulo_gravado, dict) else ""
+                    if contar_palavra_chave_literal(titulo_texto_gravado, palavra_titulos_gravada) == 1:
+                        titulos_com_keyword_gravados += 1
+                    if ":" in titulo_texto_gravado:
+                        titulos_com_dois_pontos_gravados += 1
+                    if titulo_texto_gravado.casefold().startswith(palavra_titulos_gravada.casefold()):
+                        titulos_inicio_keyword_gravados += 1
+            if titulos_com_keyword_gravados != 5:
+                erros_pos_gravacao.append(f"A palavra-chave exata deve aparecer uma vez em cada título do JSON gravado; válidos: {titulos_com_keyword_gravados}/5.")
+            if titulos_com_dois_pontos_gravados:
+                erros_pos_gravacao.append(f"Foram encontrados dois-pontos em {titulos_com_dois_pontos_gravados} título(s) no JSON gravado.")
+            if titulos_inicio_keyword_gravados == 5:
+                erros_pos_gravacao.append("Os cinco títulos gravados começam pela palavra-chave; é necessário variar sua posição.")
 
         if erros_pos_gravacao:
             print("\n❌ GRAVAÇÃO REJEITADA NA CONFERÊNCIA DO DISCO")
@@ -26342,7 +26511,7 @@ def salvar_banco(
             return False
 
         if categoria == "pagina":
-            print("\n✅ JSON VALIDADO NO DISCO — 5 blocos / 15 parágrafos (sem fragmentos)")
+            print(f"\n✅ JSON VALIDADO NO DISCO — 5 títulos / 5 blocos / 15 parágrafos | palavra-chave exata uma vez em cada título")
         else:
             mapa_gravado = tema_gravado.get("mapa_mead", {}) if isinstance(tema_gravado, dict) else {}
             if categoria == "mapa_mead" and str(mapa_gravado.get("texto", "")).strip() != str(texto or "").strip():
@@ -31845,13 +32014,12 @@ def _docx_inserir_segmentos_se_existirem(documento, dados_pagina, bloco_numero):
 
     return True
 
-def _docx_adicionar_bloco(documento, bloco, numero):
+def _docx_adicionar_bloco(documento, bloco, numero, inserir_segmentos=None, segmentos_entre_paragrafos=False):
+    """Adiciona título e parágrafos; segmentos podem entrar entre P2/P3 ou após P3."""
     if not isinstance(bloco, dict):
         return
     titulo = str(bloco.get("titulo", "") or "").strip()
     if titulo:
-        # O título do segundo bloco fica alinhado à esquerda.
-        # Os parágrafos e os demais títulos mantêm o alinhamento padrão.
         alinhamento_titulo = (
             WD_ALIGN_PARAGRAPH.LEFT if numero in (1, 2) else None
         )
@@ -31865,8 +32033,14 @@ def _docx_adicionar_bloco(documento, bloco, numero):
         paragrafos = []
 
     # O DOCX usa exclusivamente o texto editorial já salvo no JSON.
-    for texto in paragrafos[:3]:
+    for indice, texto in enumerate(paragrafos[:3]):
         _docx_adicionar_paragrafo(documento, texto, tamanho=11)
+        if indice == 1 and inserir_segmentos and segmentos_entre_paragrafos:
+            inserir_segmentos()
+
+    if inserir_segmentos and not segmentos_entre_paragrafos:
+        inserir_segmentos()
+
 def _docx_definir_idioma_ptbr(documento):
     """Define Português (Brasil) como idioma de revisão do documento."""
     idioma = "pt-BR"
@@ -31908,7 +32082,7 @@ def _docx_definir_idioma_ptbr(documento):
 
 
 def gerar_docx_mead(dados_pagina, pasta_destino, nome_arquivo_base=""):
-    """Gera DOCX a partir do JSON já gravado; não chama Ollama nem pesquisa."""
+    """Gera DOCX conforme o layout editorial fixo, com duas áreas aleatórias."""
     if not isinstance(dados_pagina, dict):
         raise ValueError("Dados da página inválidos para geração do DOCX.")
     if not pasta_destino:
@@ -31936,7 +32110,6 @@ def gerar_docx_mead(dados_pagina, pasta_destino, nome_arquivo_base=""):
     except Exception:
         pass
 
-    # A estrutura do banco mantém os metadados da página separados dos blocos.
     tema = str(dados_pagina.get("tema", "") or "").strip()
     titulo = str(dados_pagina.get("h1", "") or dados_pagina.get("titulo", "") or tema).strip()
     subtitulo = str(dados_pagina.get("subtitulo", "") or "").strip()
@@ -31945,104 +32118,105 @@ def gerar_docx_mead(dados_pagina, pasta_destino, nome_arquivo_base=""):
         tags_txt = ", ".join(str(x).strip() for x in tags if str(x).strip())
     else:
         tags_txt = str(tags or "").strip()
-    if tags_txt:
-        _docx_adicionar_paragrafo(documento, tags_txt, tamanho=11, alinhamento=WD_ALIGN_PARAGRAPH.CENTER, espaco_depois=8)
 
-    # Título e subtítulo de abertura.
-    _docx_adicionar_paragrafo(documento, titulo, tamanho=14, negrito=True, alinhamento=WD_ALIGN_PARAGRAPH.CENTER)
+    # 1) CABEÇALHO — sempre no início.
+    if tags_txt:
+        _docx_adicionar_paragrafo(documento, tags_txt, tamanho=11,
+                                  alinhamento=WD_ALIGN_PARAGRAPH.CENTER, espaco_depois=8)
+    _docx_adicionar_paragrafo(documento, titulo, tamanho=14, negrito=True,
+                              alinhamento=WD_ALIGN_PARAGRAPH.CENTER)
     if subtitulo:
-        _docx_adicionar_paragrafo(documento, subtitulo, tamanho=11, alinhamento=WD_ALIGN_PARAGRAPH.CENTER)
+        _docx_adicionar_paragrafo(documento, subtitulo, tamanho=11,
+                                  alinhamento=WD_ALIGN_PARAGRAPH.CENTER)
     _docx_adicionar_separador(documento)
 
     imagens = _docx_obter_imagens(dados_pagina)
-    imagens_informadas = any(_docx_imagem_valor(imagens, n).get("arquivo") or _docx_imagem_valor(imagens, n).get("url") for n in range(1, 7))
-    if imagens_informadas:
-        _docx_adicionar_par_imagens(documento, imagens, 1, 2)
-    else:
-        _docx_adicionar_paragrafo(documento, "[Imagem 1]", tamanho=11, alinhamento=WD_ALIGN_PARAGRAPH.LEFT, cor=RGBColor(68, 114, 196))
-        _docx_adicionar_paragrafo(documento, "[Imagem 2]", tamanho=11, alinhamento=WD_ALIGN_PARAGRAPH.LEFT, cor=RGBColor(68, 114, 196))
+    blocos = _docx_obter_blocos(dados_pagina)
+
+    def adicionar_par_imagens(n1, n2):
+        _docx_adicionar_par_imagens(documento, imagens, n1, n2)
+
+    # 2) IMAGENS 1/2 — posição fixa: imediatamente após o cabeçalho.
+    adicionar_par_imagens(1, 2)
     _docx_adicionar_separador(documento)
 
+    # 3) BLOCO 1 — posição fixa.
+    _docx_adicionar_bloco(documento, blocos.get("bloco_1", {}), 1)
 
-    blocos = _docx_obter_blocos(dados_pagina)
-    posicionamento_imagens = dados_pagina.get("posicionamento_imagens", {})
-    if not isinstance(posicionamento_imagens, dict):
-        posicionamento_imagens = {}
-    try:
-        pos_imagens_34 = int(posicionamento_imagens.get("imagem_3", 2) or 2)
-    except Exception:
-        pos_imagens_34 = 2
-
-    for numero in range(1, 6):
-        # Imagens 3 e 4 ficam na posição gravada; padrão do modelo: antes do bloco 2.
-        if numero == pos_imagens_34:
-        
-            _docx_adicionar_separador(documento)
-            _docx_adicionar_paragrafo(documento, "Otimização", tamanho=14, negrito=True, cor=RGBColor(255, 0, 0))
-            if imagens_informadas:
-                _docx_adicionar_par_imagens(documento, imagens, 3, 4)
-            else:
-                _docx_adicionar_paragrafo(documento, "[Imagem 3]", tamanho=11, alinhamento=WD_ALIGN_PARAGRAPH.LEFT, cor=RGBColor(68, 114, 196))
-                _docx_adicionar_paragrafo(documento, "[Imagem 4]", tamanho=11, alinhamento=WD_ALIGN_PARAGRAPH.LEFT, cor=RGBColor(68, 114, 196))
-            _docx_adicionar_separador(documento)
-
-        bloco = blocos.get(f"bloco_{numero}", {})
-        _docx_adicionar_bloco(documento, bloco, numero)
-
-        if numero == 1:
-            # Assinatura institucional intermediária preservada no modelo DOCX.
-            _docx_adicionar_separador(documento)
-            _docx_adicionar_paragrafo(
-                documento,
-                "Entre em Contato e Solicite seu Orçamento!",
-                tamanho=14,
-                negrito=True,
-                alinhamento=WD_ALIGN_PARAGRAPH.CENTER
-            )
-            _docx_adicionar_paragrafo(
-                documento,
-                "Conte com nossa equipe para esclarecer suas dúvidas e orientar a contratação de serviços e equipamentos de acordo com as necessidades do seu projeto.",
-                tamanho=11,
-                alinhamento=WD_ALIGN_PARAGRAPH.CENTER
-            )
-            _docx_adicionar_paragrafo(
-                documento,
-                "Entre em contato pelo WhatsApp, telefone ou e-mail. Teremos satisfação em conhecer sua demanda e apresentar nossas soluções.",
-                tamanho=11,
-                alinhamento=WD_ALIGN_PARAGRAPH.CENTER
-            )
-
-        # No modelo recebido, a lista de segmentos aparece após o terceiro bloco.
-        if numero == 3:
-            dados_segmentos = dict(dados_pagina)
-            posicionamento = dados_segmentos.get("posicionamento_listas", {})
-            if not isinstance(posicionamento, dict):
-                posicionamento = {}
-            try:
-                pos_segmentos = int(posicionamento.get("bloco") or 3)
-            except Exception:
-                pos_segmentos = 3
-            dados_segmentos["posicionamento_listas"] = {"bloco": pos_segmentos}
-            _docx_inserir_segmentos_se_existirem(documento, dados_segmentos, numero)
-        elif numero in (4, 5):
-            _docx_inserir_segmentos_se_existirem(documento, dados_pagina, numero)
-        # O bloco 1 termina com a chamada comercial; não inserir separador
-        # aqui, pois a seção "Otimização" vem imediatamente em seguida.
-        if numero != 1:
-            _docx_adicionar_separador(documento)
-
-    nome_site = str(dados_pagina.get("nome_site", "") or "").strip()
-    titulo_cta_final = f"Fale com a {nome_site}" if nome_site else "Fale com nossa equipe"
-    _docx_adicionar_paragrafo(documento, titulo_cta_final, tamanho=14, negrito=True)
+    # 4) ASSINATURA — posição fixa, imediatamente após o bloco 1.
+    _docx_adicionar_separador(documento)
+    _docx_adicionar_paragrafo(
+        documento, "Entre em Contato e Solicite seu Orçamento!", tamanho=14,
+        negrito=True, alinhamento=WD_ALIGN_PARAGRAPH.CENTER
+    )
     _docx_adicionar_paragrafo(
         documento,
-        f"Entre em contato com nossos profissionais e solicite mais informações sobre {titulo}. Estamos à disposição!",
-        tamanho=11,
-        alinhamento=WD_ALIGN_PARAGRAPH.LEFT
+        "Conte com nossa equipe para esclarecer suas dúvidas e orientar a contratação de serviços e equipamentos de acordo com as necessidades do seu projeto.",
+        tamanho=11, alinhamento=WD_ALIGN_PARAGRAPH.CENTER
+    )
+    _docx_adicionar_paragrafo(
+        documento,
+        "Entre em contato pelo WhatsApp, telefone ou e-mail. Teremos satisfação em conhecer sua demanda e apresentar nossas soluções.",
+        tamanho=11, alinhamento=WD_ALIGN_PARAGRAPH.CENTER
     )
 
+    # 5) ÁREA DE OTIMIZAÇÃO — somente aqui ocorre o sorteio entre bloco 2 e imagens 3/4.
+    _docx_adicionar_separador(documento)
+    _docx_adicionar_paragrafo(documento, "Otimização", tamanho=14, negrito=True,
+                              cor=RGBColor(255, 0, 0))
+    imagens_34_antes = random.choice((True, False))
+
+    # 6) SEGMENTOS — sorteio restrito aos blocos 3/4 e às duas posições previstas.
+    segmentos = dados_pagina.get("segmentos_listas", {})
+    ha_segmentos = isinstance(segmentos, dict) and any(
+        isinstance(lista, list) and any(str(item or "").strip() for item in lista)
+        for lista in segmentos.values()
+    )
+    bloco_segmentos = random.choice((3, 4)) if ha_segmentos else None
+    segmentos_entre_paragrafos = random.choice((True, False)) if ha_segmentos else False
+
+    print(
+        "DOCX LAYOUT:",
+        "imagens_1_2=fixas_no_topo",
+        "| imagens_3_4=", "antes_do_bloco_2" if imagens_34_antes else "depois_do_bloco_2",
+        "| segmentos_bloco=", bloco_segmentos,
+        "| segmentos_antes_do_ultimo_paragrafo=", segmentos_entre_paragrafos
+    )
+
+    def inserir_segmentos():
+        dados_segmentos = dict(dados_pagina)
+        dados_segmentos["posicionamento_listas"] = {"bloco": bloco_segmentos}
+        _docx_inserir_segmentos_se_existirem(documento, dados_segmentos, bloco_segmentos)
+
+    if imagens_34_antes:
+        adicionar_par_imagens(3, 4)
+        _docx_adicionar_separador(documento)
+        _docx_adicionar_bloco(documento, blocos.get("bloco_2", {}), 2)
+    else:
+        _docx_adicionar_bloco(documento, blocos.get("bloco_2", {}), 2)
+        _docx_adicionar_separador(documento)
+        adicionar_par_imagens(3, 4)
+
+    _docx_adicionar_separador(documento)
+
+    # 7) BLOCOS 3 E 4 — ordem fixa; segmentos podem entrar em apenas um deles.
+    for numero in (3, 4):
+        bloco = blocos.get(f"bloco_{numero}", {})
+        if numero == bloco_segmentos:
+            _docx_adicionar_bloco(
+                documento, bloco, numero,
+                inserir_segmentos=inserir_segmentos,
+                segmentos_entre_paragrafos=segmentos_entre_paragrafos
+            )
+        else:
+            _docx_adicionar_bloco(documento, bloco, numero)
+        _docx_adicionar_separador(documento)
+
+    # 8) BLOCO 5 — sempre o último elemento editorial; sem CTA extra após ele.
+    _docx_adicionar_bloco(documento, blocos.get("bloco_5", {}), 5)
+
     base_nome = str(nome_arquivo_base or titulo or "documento").strip()
-    nome_arquivo = re.sub(r"[^a-zA-Z0-9À-ÿ_-]+", "_", base_nome.lower()).strip("_") + ".docx"
+    nome_arquivo = normalizar_nome_arquivo_keyword(base_nome) + ".docx"
     caminho = os.path.join(pasta_destino, nome_arquivo)
     documento.core_properties.title = titulo
     documento.core_properties.subject = "Página gerada a partir do conteudo.json"
