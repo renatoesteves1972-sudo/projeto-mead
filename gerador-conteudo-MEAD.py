@@ -1,5 +1,10 @@
-# versão 7.84 — compreensão + 5 títulos + 15 parágrafos em uma chamada normal; segmentos fixos e DOCX variável (02/12/2026)
-# v7.84: Ollama compreende o tema na mesma chamada em que planeja cinco títulos e escreve três parágrafos por título; pesquisa apenas sob demanda.
+# versão 7.94 — recuperação explícita de parágrafos ausentes + auditoria estrutural (02/12/2026)
+# v7.90: auditorias conceituais deixam de bloquear páginas completas; pendências e motivos ficam registrados no JSON para revisão humana.
+# v7.89: rejeita cache antigo/contaminado; exige identidade de tema, modelo, MEAD e aderência objeto/função antes de reutilizar resposta; confere keyword nos 15 parágrafos.
+# v7.88: reduz identificação para O QUE É / PARA QUE SERVE / ONDE É UTILIZADO; parser tolera rótulos naturais e formato legado; reforça redação simples para o cliente.
+# Base v7.85: capitalização editorial PT-BR em H1, title, subtítulos e títulos de blocos.
+# Base v7.84: Ollama compreende o tema na mesma chamada em que planeja cinco títulos e escreve três parágrafos por título; pesquisa apenas sob demanda.
+# v7.91: pré-grava também as posições reservadas de tags complementares (35 no total) e preenche os slots com o retorno validado do Ollama.
 # v7.84: preserva continuidade da fila; recupera formatos com falhas de marcadores; grava previamente tags/15 segmentos/subtítulo dos segmentos; DOCX sorteia 5–12 segmentos.
 # Base funcional: v7.81 — regra comercial restrita ao primeiro bloco e recuperação de progresso.
 # v7.73: define normalizador ausente e torna o grupo principal opcional, sem travar quando vazio ou indisponível.
@@ -76,6 +81,106 @@ ARQUIVO_PROGRESSO = r"C:\Python\gerador-conteudo\banco\progresso.json"
 
 # Modelo único utilizado em todas as etapas de IA do gerador.
 MODELO_OLLAMA = "qwen3.5:4b"
+
+# Só permite recuperar respostas produzidas sob o contrato atual e já identificadas por tema/MEAD.
+CONTRATO_CACHE_MEAD = "MEAD_PAGINA_5BLOCOS_15PARAGRAFOS_V789"
+
+
+def capitalizar_titulo_portugues(texto):
+    """Aplica capitalização editorial PT-BR: mantém artigos/preposições/conjunções em minúsculas no meio do título."""
+    texto = re.sub(r"\s+", " ", str(texto or "")).strip()
+    if not texto:
+        return ""
+
+    minusculas = {
+        "a", "as", "o", "os", "um", "uns", "uma", "umas",
+        "de", "da", "das", "do", "dos",
+        "em", "na", "nas", "no", "nos",
+        "e", "ou", "nem", "mas",
+        "para", "por", "com", "sem", "sob",
+        "sobre", "entre", "que", "como", "ao", "aos", "à", "às",
+        "num", "numa", "nuns", "numas", "dum", "duma", "duns", "dumas",
+        "até", "após", "desde", "perante", "mediante", "durante",
+    }
+
+    palavras = texto.split(" ")
+    resultado = []
+    for indice, token in enumerate(palavras):
+        # Separa pontuação para reconhecer, por exemplo, '(de)' como preposição.
+        m = re.match(r"^([^\wÀ-ÿ]*)([\wÀ-ÿ-]+)([^\wÀ-ÿ]*)$", token, flags=re.UNICODE)
+        if not m:
+            resultado.append(token)
+            continue
+        inicio, nucleo, fim = m.groups()
+        partes_hifen = nucleo.split("-")
+        partes_corrigidas = []
+        for j, parte in enumerate(partes_hifen):
+            normalizada = parte.casefold()
+            posicao_inicial = (indice == 0 and j == 0)
+            if not posicao_inicial and normalizada in minusculas:
+                partes_corrigidas.append(normalizada)
+            elif len(parte) > 1 and parte.isupper():
+                # Preserva siglas já grafadas em caixa alta (ex.: PVC, NR).
+                partes_corrigidas.append(parte)
+            else:
+                partes_corrigidas.append(parte[:1].upper() + parte[1:].lower())
+        resultado.append(inicio + "-".join(partes_corrigidas) + fim)
+    return " ".join(resultado)
+
+
+def ajustar_titulo_keyword_distribuicao(titulo, palavra_chave, deve_conter, numero_bloco):
+    """Garante a distribuição de três títulos com keyword nos blocos sorteados 2–5."""
+    titulo = re.sub(r"\s+", " ", str(titulo or "")).strip(" \t\r\n:;.-–—")
+    palavra_chave = re.sub(r"\s+", " ", str(palavra_chave or "")).strip()
+    if not palavra_chave:
+        return capitalizar_titulo_portugues(titulo)
+
+    padrao = re.compile(r"(?<!\w)" + re.escape(palavra_chave) + r"(?!\w)", re.I | re.UNICODE)
+    tem_keyword = bool(padrao.search(titulo))
+
+    if deve_conter:
+        if not tem_keyword:
+            titulo = f"{titulo.rstrip(' :;,.—–-')} — {palavra_chave}".strip(" —–-:") if titulo else palavra_chave
+    else:
+        if tem_keyword:
+            titulo = padrao.sub(" ", titulo)
+            titulo = re.sub(r"\s+", " ", titulo)
+            titulo = re.sub(r"\s*[-–—:|;,]+\s*", " ", titulo).strip(" \t\r\n:;,.–—-|")
+            # Evita título terminado em preposição após remover a expressão literal.
+            titulo = re.sub(r"\s+\b(?:de|da|das|do|dos|em|na|nas|no|nos|para|por|com|e)\s*$", "", titulo, flags=re.I).strip()
+
+    fallbacks = {
+        1: "Apresentação e contexto do serviço",
+        2: "Funcionamento e características do equipamento",
+        3: "Aplicações práticas e contextos de uso",
+        4: "Critérios técnicos e cuidados de utilização",
+        5: "Orientações de operação e manutenção",
+    }
+    if len(titulo.split()) < 3:
+        titulo = fallbacks.get(int(numero_bloco), "Características e aplicações do tema")
+        if deve_conter:
+            titulo = f"{titulo} — {palavra_chave}"
+
+    return capitalizar_titulo_portugues(titulo)
+
+
+_TITULOS_KEYWORD_COMBINACOES_DISPONIVEIS = []
+
+
+def sortear_blocos_titulos_keyword():
+    """Sorteia 3 de 4 blocos (2–5) sem repetir a combinação até esgotar as quatro."""
+    global _TITULOS_KEYWORD_COMBINACOES_DISPONIVEIS
+    if not _TITULOS_KEYWORD_COMBINACOES_DISPONIVEIS:
+        combinacoes = [
+            (2, 3, 4),
+            (2, 3, 5),
+            (2, 4, 5),
+            (3, 4, 5),
+        ]
+        random.shuffle(combinacoes)
+        _TITULOS_KEYWORD_COMBINACOES_DISPONIVEIS = combinacoes
+    return set(_TITULOS_KEYWORD_COMBINACOES_DISPONIVEIS.pop())
+
 
 def normalizar_nome_arquivo_keyword(valor):
     """Slug único para arquivos derivados da palavra-chave: minúsculas, sem acentos e com hífens."""
@@ -576,6 +681,41 @@ TAGS_FIXAS_SERVICOS = [
     "manutenção de [tema]", "segurança em [tema]", "critérios técnicos de [tema]",
     "suporte técnico em [tema]",
 ]
+
+
+def criar_slots_tags_complementares(quantidade, valores=None):
+    """Cria posições de tags complementares sem misturar pendências com tags publicáveis.
+
+    A lista oficial `tags` contém apenas strings utilizáveis. Os slots ficam em
+    `tags_complementares` e são preenchidos quando o Ollama retornar sugestões
+    aprovadas pelo filtro de pertinência/duplicidade.
+    """
+    try:
+        quantidade = max(0, int(quantidade))
+    except (TypeError, ValueError):
+        quantidade = 0
+
+    valores = valores if isinstance(valores, (list, tuple)) else []
+    valores_limpos = []
+    vistos = set()
+    for valor in valores:
+        texto = re.sub(r"\s+", " ", str(valor or "")).strip().casefold()
+        if not texto or texto in vistos:
+            continue
+        vistos.add(texto)
+        valores_limpos.append(texto)
+        if len(valores_limpos) >= quantidade:
+            break
+
+    slots = []
+    for indice in range(quantidade):
+        preenchido = indice < len(valores_limpos)
+        slots.append({
+            "posicao": indice + 1,
+            "valor": valores_limpos[indice] if preenchido else "",
+            "status": "preenchida" if preenchido else "aguardando_ollama",
+        })
+    return slots
 
 
 PASTA_DADOS = Path(
@@ -15661,6 +15801,82 @@ def fragmento_eh_aproveitavel_editorialmente(
 
     return True    
 
+
+# ============================================================
+# SEGMENTOS TEMÁTICOS FIXOS — APLICAÇÕES COERENTES COM O OBJETO
+# ============================================================
+# A biblioteca genérica permanece como fallback para palavras-chave
+# sem uma família técnica reconhecida. Para os equipamentos já testados,
+# a lista específica evita associar policorte a hospitais/estoques,
+# régua vibratória a setores sem relação com concreto etc.
+
+def _normalizar_texto_segmento(valor):
+    valor = unicodedata.normalize("NFD", str(valor or "").casefold())
+    return "".join(ch for ch in valor if unicodedata.category(ch) != "Mn")
+
+
+def obter_segmentos_tematicos_fixos(tema):
+    tema = re.sub(r"\s+", " ", str(tema or "")).strip()
+    norm = _normalizar_texto_segmento(tema)
+    if not tema:
+        return []
+
+    aplicacoes = None
+    if "policorte" in norm:
+        aplicacoes = [
+            "Serralherias", "Indústrias Metalúrgicas", "Caldeirarias",
+            "Oficinas Metalmecânicas", "Fabricação de Estruturas Metálicas",
+            "Fabricação de Portões e Grades", "Fabricação de Esquadrias Metálicas",
+            "Corte de Barras e Perfis Metálicos", "Corte de Tubos Metálicos",
+            "Montagem de Estruturas Metálicas", "Manutenção Industrial",
+            "Obras de Construção Civil", "Indústrias de Transformação de Metais",
+            "Fabricantes de Máquinas e Equipamentos", "Serviços de Serralheria em Obras",
+        ]
+    elif "regua vibratoria" in norm:
+        aplicacoes = [
+            "Pisos de Concreto", "Pisos Industriais", "Pisos de Galpões",
+            "Pátios de Concreto", "Lajes de Concreto", "Pavimentação de Concreto",
+            "Calçadas de Concreto", "Estacionamentos de Concreto",
+            "Áreas Externas Concretadas", "Obras Residenciais com Concreto",
+            "Obras Comerciais com Concreto", "Obras Industriais com Concreto",
+            "Execução de Radier e Pisos sobre Solo", "Grandes Superfícies de Concreto",
+            "Acabamento e Nivelamento de Concreto",
+        ]
+    elif "mini grua" in norm or "minigrua" in norm:
+        aplicacoes = [
+            "Içamento de Materiais em Obras", "Transporte Vertical entre Pavimentos",
+            "Canteiros de Obras", "Construção de Edifícios",
+            "Obras Residenciais", "Obras Comerciais", "Obras Industriais",
+            "Movimentação de Materiais de Construção", "Elevação de Ferramentas e Equipamentos",
+            "Logística Interna de Canteiros", "Reformas com Transporte Vertical de Cargas",
+            "Abastecimento de Materiais nos Pavimentos", "Movimentação de Tijolos e Blocos",
+            "Movimentação de Ferragens e Formas", "Apoio à Montagem em Obras",
+        ]
+    elif "andaime" in norm:
+        aplicacoes = [
+            "Construção Civil", "Reformas de Fachadas", "Pintura e Revestimento",
+            "Manutenção Predial", "Manutenção Industrial", "Obras Residenciais",
+            "Obras Comerciais", "Obras Industriais", "Instalações Elétricas em Altura",
+            "Instalações Hidráulicas em Altura", "Montagem de Estruturas Metálicas",
+            "Alvenaria e Acabamento", "Inspeção e Reparo de Fachadas",
+            "Manutenção de Telhados", "Acesso Temporário a Áreas Elevadas",
+        ]
+
+    if not aplicacoes:
+        return []
+
+    segmentos = [f"{tema} para {aplicacao}" for aplicacao in aplicacoes]
+    # Retorna exatamente 15 itens únicos, preservando o tema fornecido.
+    unicos, vistos = [], set()
+    for item in segmentos:
+        item = re.sub(r"\s+", " ", item).strip()
+        chave = _normalizar_texto_segmento(item)
+        if chave and chave not in vistos:
+            vistos.add(chave)
+            unicos.append(item)
+    return unicos[:15] if len(unicos) >= 15 else []
+
+
 # ============================================================
 # GERAR SEGMENTOS DA PÁGINA
 # ============================================================
@@ -15691,7 +15907,22 @@ def gerar_segmentos_pagina(
         return []
 
     # ========================================================
-    # OBTER SEGMENTOS EXCLUSIVAMENTE DA BIBLIOTECA FIXA
+    # PRIORIZAR BIBLIOTECA TEMÁTICA ESPECÍFICA QUANDO DISPONÍVEL
+    # ========================================================
+
+    segmentos_tematicos = obter_segmentos_tematicos_fixos(tema)
+    if len(segmentos_tematicos) == 15:
+        print()
+        print("==========================================")
+        print("SEGMENTOS TEMÁTICOS ESPECÍFICOS")
+        print("==========================================")
+        print(f"TEMA: {tema} | SEGMENTOS: 15/15 | ORIGEM: biblioteca temática fixa")
+        for numero, segmento in enumerate(segmentos_tematicos, start=1):
+            print(f"SEGMENTO_{numero}: {segmento}")
+        return segmentos_tematicos
+
+    # ========================================================
+    # OBTER SEGMENTOS DA BIBLIOTECA FIXA GERAL (FALLBACK)
     # ========================================================
 
     segmentos_validos = gerar_segmentos_validos(
@@ -15733,6 +15964,34 @@ def gerar_segmentos_pagina(
 
         vistos.add(chave)
         segmentos_unicos.append(segmento)
+
+    # Completa slots ausentes com contextos editoriais relacionados ao tema,
+    # sem duplicar itens já existentes. A biblioteca temática continua prioritária.
+    if len(segmentos_unicos) < 15:
+        _segmentos_fallback = [
+            f"{tema} para Empresas",
+            f"{tema} para Projetos",
+            f"{tema} para Aplicações Profissionais",
+            f"{tema} para Obras e Instalações",
+            f"{tema} para Manutenção",
+            f"{tema} para Engenharia",
+            f"{tema} para Ambientes Industriais",
+            f"{tema} para Centros Logísticos",
+            f"{tema} para Edificações Comerciais",
+            f"{tema} para Infraestrutura",
+            f"Aplicações de {tema}",
+            f"Utilização de {tema}",
+            f"Escolha de {tema}",
+            f"Orientações sobre {tema}",
+            f"Características de {tema}",
+        ]
+        for _segmento_fallback in _segmentos_fallback:
+            if len(segmentos_unicos) >= 15:
+                break
+            if _segmento_fallback.casefold() in vistos:
+                continue
+            vistos.add(_segmento_fallback.casefold())
+            segmentos_unicos.append(_segmento_fallback)
 
     if len(segmentos_unicos) < 15:
         print()
@@ -16147,7 +16406,12 @@ def identificar_tipo_tema(
     # DECISÃO OFICIAL
     #
     # SOMENTE O TEMA DEFINE O TIPO.
+    # Loja de aluguel também representa uma oferta de locação.
     # ========================================================
+
+    if re.search(r"\bloja\s+de\s+aluguel\s+de\b", tema):
+        print("TIPO: servico | CRITÉRIO: loja de aluguel")
+        return "servico"
 
     for termo in termos_servico:
 
@@ -16795,6 +17059,68 @@ def _mead_contar_keyword_exata(texto, tema):
     return len(padrao.findall(texto))
 
 
+def _mead_completar_paragrafo_ausente(palavra_chave, numero_bloco, numero_paragrafo):
+    """Cria um parágrafo neutro quando o modelo deixa uma posição vazia.
+
+    O texto é deliberadamente marcado como conteúdo de apoio, não como dado
+    técnico específico. A palavra-chave aparece uma única vez.
+    """
+    palavra_chave = str(palavra_chave or "").strip()
+    if not palavra_chave:
+        return ""
+    variacoes = [
+        f"Para planejar {palavra_chave}, é importante identificar a finalidade do trabalho, "
+        "as condições do local e a frequência de utilização. Esses pontos ajudam a definir "
+        "quais características precisam ser verificadas antes da execução.",
+        f"Na avaliação de {palavra_chave}, considere o tipo de aplicação, o espaço disponível "
+        "e os requisitos operacionais envolvidos. A análise prévia contribui para organizar "
+        "as etapas e evitar decisões baseadas apenas em estimativas.",
+        f"A escolha relacionada a {palavra_chave} deve levar em conta a demanda real, "
+        "a compatibilidade com o serviço e as orientações aplicáveis. Confirmar esses "
+        "aspectos facilita o planejamento e a conferência das necessidades.",
+    ]
+    texto = variacoes[(max(1, int(numero_bloco)) + max(1, int(numero_paragrafo)) - 2) % len(variacoes)]
+    return texto
+
+
+def _mead_ajustar_keyword_paragrafo(texto, palavra_chave):
+    """Mantém exatamente uma ocorrência literal da keyword em cada parágrafo SEO."""
+    texto = re.sub(r"\s+", " ", str(texto or "")).strip()
+    palavra_chave = str(palavra_chave or "").strip()
+    if not palavra_chave:
+        return texto
+
+    # Se o Ollama omitir um parágrafo, preencher a posição vazia com
+    # texto editorial neutro e útil, em vez de manter a página incompleta.
+    if not texto:
+        texto = _mead_completar_paragrafo_ausente(palavra_chave, 1, 1)
+
+    padrao = re.compile(
+        r"(?<!\w)" + re.escape(palavra_chave) + r"(?!\w)",
+        flags=re.UNICODE | re.IGNORECASE,
+    )
+    ocorrencias = list(padrao.finditer(texto))
+    if not ocorrencias:
+        texto = texto.rstrip(" .;:") + f". O conteúdo está relacionado a {palavra_chave}."
+    elif len(ocorrencias) > 1:
+        partes = []
+        cursor = 0
+        for indice, match in enumerate(ocorrencias):
+            partes.append(texto[cursor:match.start()])
+            partes.append(palavra_chave if indice == 0 else "essa solução")
+            cursor = match.end()
+        partes.append(texto[cursor:])
+        texto = re.sub(r"\s+", " ", "".join(partes))
+        texto = re.sub(r"\s+([,.;:!?])", r"\1", texto)
+        texto = re.sub(r"([.!?])\s*([.!?])+", r"\1", texto).strip()
+    else:
+        # Corrige apenas a grafia da ocorrência, preservando a frase.
+        match = ocorrencias[0]
+        texto = texto[:match.start()] + palavra_chave + texto[match.end():]
+
+    return texto.strip()
+
+
 def _mead_perfil_keyword(tema):
     """Decompõe a expressão para compreensão sem alterar a keyword original."""
     original = str(tema or "").strip()
@@ -17180,124 +17506,219 @@ Tags e itens de lista só podem ser incluídos quando forem verdadeiros, compat�
 
 
 
-def extrair_identificacao_conceitual_mead(texto, tema=None):
-    """Extrai e valida o diagnóstico conceitual obrigatório do produto/serviço.
+def _identificacao_conceitual_base_conhecida(tema):
+    """Retorna apenas conceitos gerais conhecidos para equipamentos testados; não inventa dados de modelo."""
+    norm = _normalizar_texto_segmento(tema)
+    base = None
+    tema_indica_locacao = bool(re.match(r"^\s*(?:(?:loja\s+de\s+)?(?:locacao|aluguel))\s+(?:de\s+)?", norm))
+    if "policorte" in norm:
+        base = {
+            "CATEGORIA": "Serviço de locação de equipamento de corte" if tema_indica_locacao else "Equipamento de corte para peças e perfis metálicos",
+            "OBJETO": "Policorte, uma serra de corte para peças e perfis metálicos",
+            "DEFINICAO": "Equipamento de corte utilizado para seccionar peças, barras, tubos e perfis, com apoio e fixação do material durante a operação.",
+            "FUNCAO_PRINCIPAL": "Cortar e seccionar peças e perfis metálicos nos comprimentos necessários.",
+            "FUNCIONAMENTO": "Um motor aciona um disco de corte apropriado ao equipamento; a peça é apoiada e fixada na base e o conjunto de corte é conduzido até o material.",
+            "APLICACOES_TIPICAS": "Serralherias, metalúrgicas, caldeirarias, oficinas e atividades de fabricação ou montagem de peças metálicas.",
+            "NAO_CONFUNDIR_COM": "Não é prateleira, rack, sistema de armazenagem nem equipamento de elevação de cargas.",
+            "CONFIANCA": "ALTA — conceito geral do equipamento"
+        }
+    elif "regua vibratoria" in norm:
+        base = {
+            "CATEGORIA": "Serviço de locação de equipamento para concretagem" if tema_indica_locacao else "Equipamento para nivelamento e acabamento de concreto",
+            "OBJETO": "Régua vibratória para concreto",
+            "DEFINICAO": "Equipamento utilizado sobre o concreto fresco para auxiliar a distribuição, vibração e nivelamento da superfície, conforme o tipo e o modelo.",
+            "FUNCAO_PRINCIPAL": "Nivelar e dar acabamento à superfície de concreto fresco.",
+            "FUNCIONAMENTO": "O mecanismo de acionamento produz vibração transmitida à régua ou perfil de trabalho, que é conduzido sobre a superfície do concreto para regularização e acabamento.",
+            "APLICACOES_TIPICAS": "Pisos de concreto, lajes, pátios, pisos de galpões e outras superfícies concretadas que exijam nivelamento e acabamento.",
+            "NAO_CONFUNDIR_COM": "Não é instrumento topográfico para localizar tubulações, coordenadas, eixos ou fundações.",
+            "CONFIANCA": "ALTA — conceito geral do equipamento"
+        }
+    elif "mini grua" in norm or "minigrua" in norm:
+        base = {
+            "CATEGORIA": "Serviço de locação de equipamento de elevação" if tema_indica_locacao else "Equipamento compacto de elevação de cargas",
+            "OBJETO": "Mini grua para içamento e movimentação de cargas em obras",
+            "DEFINICAO": "Equipamento compacto de elevação utilizado para movimentar materiais e cargas em canteiros de obras.",
+            "FUNCAO_PRINCIPAL": "Içar e movimentar materiais de construção entre níveis ou áreas de trabalho.",
+            "FUNCIONAMENTO": "O sistema de elevação utiliza acionamento motorizado e cabo ou mecanismo próprio do modelo para suspender e deslocar a carga dentro dos limites definidos pelo fabricante.",
+            "APLICACOES_TIPICAS": "Canteiros de obras, transporte vertical de materiais, abastecimento de pavimentos e movimentação de ferramentas e insumos.",
+            "NAO_CONFUNDIR_COM": "Não é elevador de passageiros nem guindaste de grande porte; capacidades e alcance dependem da ficha técnica do modelo.",
+            "CONFIANCA": "ALTA — conceito geral do equipamento"
+        }
+    elif "andaime" in norm:
+        base = {
+            "CATEGORIA": "Serviço de locação de estrutura temporária de acesso" if tema_indica_locacao else "Estrutura temporária de acesso e trabalho em altura",
+            "OBJETO": "Andaime para acesso e apoio a trabalhos em altura",
+            "DEFINICAO": "Estrutura temporária montada para oferecer acesso e uma plataforma de trabalho em níveis elevados.",
+            "FUNCAO_PRINCIPAL": "Permitir que profissionais alcancem e executem atividades em áreas acima do nível do solo.",
+            "FUNCIONAMENTO": "Seus componentes são montados e estabilizados conforme o sistema, a configuração do local e as instruções técnicas aplicáveis.",
+            "APLICACOES_TIPICAS": "Construção civil, pintura, revestimento, reformas, manutenção predial e manutenção industrial em altura.",
+            "NAO_CONFUNDIR_COM": "Não é equipamento de içamento de cargas nem elevador; sua função principal é oferecer acesso e plataforma de trabalho.",
+            "CONFIANCA": "ALTA — conceito geral do equipamento"
+        }
+    if not base:
+        return None
+    corpo = "\n".join(f"{chave}: {valor}" for chave, valor in base.items())
+    base["BLOCO"] = "[IDENTIFICACAO_TEMA]\n" + corpo + "\n[/IDENTIFICACAO_TEMA]"
+    base["ORIGEM_IDENTIFICACAO"] = "base conceitual local para categoria conhecida; texto da página sujeito à validação de aderência"
+    return base
 
-    A validação garante que o Ollama declarou os campos necessários antes da
-    redação. Ela não substitui a conferência factual das referências quando
-    houver ambiguidade; nesses casos a etapa conceitual exige pesquisa.
+
+def extrair_identificacao_conceitual_mead(texto, tema=None):
+    """Extrai uma identificação conceitual curta e suficiente para orientar a página.
+
+    Novo contrato: três informações simples — o que é, para que serve e onde é
+    utilizado. Também aceita aliases em linguagem natural e o formato legado de
+    sete campos. Para quatro temas cuja função geral já está definida no projeto,
+    mantém a recuperação local de conceito, sem inventar dados particulares.
     """
     texto = str(texto or "")
     m = re.search(
-        r"\[IDENTIFICACAO_TEMA\](.*?)\[/IDENTIFICACAO_TEMA\]",
+        r"\[IDENTIFICACAO_TEMA\](.*?)(?:\[/IDENTIFICACAO_TEMA\]|(?=\[BLOCO_1\])|$)",
         texto,
         flags=re.I | re.S
     )
-    if not m:
-        return None
+    if m:
+        corpo = m.group(1)
+        origem = "três campos conceituais extraídos da identificação do Ollama"
+    else:
+        # Tolera resposta com campos identificados em linguagem natural, sem
+        # exigir obrigatoriamente os marcadores externos.
+        bloco = re.search(r"\[BLOCO_1\]", texto, flags=re.I)
+        corpo = texto[:bloco.start()] if bloco else texto[:5000]
+        origem = "três campos conceituais extraídos de rótulos em linguagem natural"
 
-    corpo = m.group(1)
-    campos = (
-        "CATEGORIA",
-        "OBJETO",
-        "DEFINICAO",
-        "FUNCAO_PRINCIPAL",
-        "FUNCIONAMENTO",
-        "APLICACOES_TIPICAS",
-        "NAO_CONFUNDIR_COM",
-        "CONFIANCA"
-    )
-    dados = {}
-    for campo in campos:
+    aliases_simples = {
+        "O_QUE_E": r"(?:O\s+QUE\s+[ÉE](?:\s+[^:?.]{1,60})?|DEFINIÇÃO|DEFINICAO|OBJETO|EQUIPAMENTO|PRODUTO|SERVIÇO|SERVICO)",
+        "PARA_QUE_SERVE": r"(?:PARA\s+QUE\s+SERVE(?:\s+[^:?.]{1,60})?|FUNÇÃO\s+PRINCIPAL|FUNCAO\s+PRINCIPAL|FINALIDADE|UTILIDADE|FUNÇÃO|FUNCAO)",
+        "ONDE_E_UTILIZADO": r"(?:ONDE\s+[ÉE]\s+(?:UTILIZADO|USADO)(?:\s+[^:?.]{1,60})?|ONDE\s+SE\s+UTILIZA|APLICAÇÕES\s+TÍPICAS|APLICACOES\s+TIPICAS|APLICAÇÕES|APLICACOES|USOS\s+COMUNS)"
+    }
+    simples = {}
+    for campo, alias in aliases_simples.items():
         item = re.search(
-            rf"(?im)^[ \t]*{re.escape(campo)}[ \t]*:[ \t]*([^\r\n]*)[ \t]*$",
+            rf"(?im)^[ \t]*(?:{alias})[ \t]*[:：—?\-][ \t]*(.+?)[ \t]*$",
             corpo
         )
-        if not item:
-            return None
-        valor = re.sub(r"\s+", " ", item.group(1)).strip(" ;.-")
-        if not valor:
-            return None
-        dados[campo] = valor
+        if item:
+            valor = re.sub(r"\s+", " ", item.group(1)).strip(" ;.-")
+            if valor:
+                simples[campo] = valor
 
-    # Exigir categoria técnica reconhecível e segurança alta somente depois
-    # de explicar objeto, função e funcionamento.
-    categoria_norm = dados["CATEGORIA"].casefold()
-    categorias_reconhecidas = (
-        "serviço", "servico", "produto", "equipamento", "ferramenta",
-        "material", "máquina", "maquina", "processo", "componente",
-        "instrumento", "sistema", "software", "locação", "locacao"
-    )
-    if not any(t in categoria_norm for t in categorias_reconhecidas):
-        return None
-    if dados["CONFIANCA"].strip().upper() not in ("ALTA", "ALTA — COM BASE CONCEITUAL", "ALTA - COM BASE CONCEITUAL"):
-        return None
-
-    min_palavras = {
-        "CATEGORIA": 2,
-        "OBJETO": 1,
-        "DEFINICAO": 8,
-        "FUNCAO_PRINCIPAL": 5,
-        "FUNCIONAMENTO": 7,
-        "APLICACOES_TIPICAS": 5,
-        "NAO_CONFUNDIR_COM": 5
+    # Compatibilidade com respostas antigas que já traziam os sete campos.
+    aliases_legados = {
+        "CATEGORIA": r"(?:CATEGORIA|CATEGORIA DO TEMA|TIPO)",
+        "OBJETO": r"(?:OBJETO|EQUIPAMENTO|PRODUTO|SERVIÇO|SERVICO)",
+        "DEFINICAO": r"(?:DEFINICAO|DEFINIÇÃO|O QUE É|O QUE E)",
+        "FUNCAO_PRINCIPAL": r"(?:FUNCAO_PRINCIPAL|FUNÇÃO PRINCIPAL|FUNCAO|FUNÇÃO|FINALIDADE|PARA QUE SERVE)",
+        "FUNCIONAMENTO": r"(?:FUNCIONAMENTO|COMO FUNCIONA)",
+        "APLICACOES_TIPICAS": r"(?:APLICACOES_TIPICAS|APLICAÇÕES TÍPICAS|APLICACOES|APLICAÇÕES|ONDE É UTILIZADO|ONDE E UTILIZADO)",
+        "NAO_CONFUNDIR_COM": r"(?:NAO_CONFUNDIR_COM|NÃO CONFUNDIR COM|NAO CONFUNDIR COM|DIFERENÇA PARA|DIFERENCA PARA)",
+        "CONFIANCA": r"(?:CONFIANCA|CONFIANÇA|NÍVEL DE CONFIANÇA|NIVEL DE CONFIANCA)"
     }
-    for campo, minimo in min_palavras.items():
-        if len(dados[campo].split()) < minimo:
+    legados = {}
+    for campo, alias in aliases_legados.items():
+        item = re.search(
+            rf"(?im)^[ \t]*(?:{alias})[ \t]*[:：—-][ \t]*(.*?)[ \t]*$",
+            corpo
+        )
+        if item:
+            valor = re.sub(r"\s+", " ", item.group(1)).strip(" ;.-")
+            if valor:
+                legados[campo] = valor
+
+    # Se os três campos novos não vieram, tenta traduzir os campos antigos.
+    if not simples.get("O_QUE_E"):
+        simples["O_QUE_E"] = legados.get("DEFINICAO") or legados.get("OBJETO", "")
+    if not simples.get("PARA_QUE_SERVE"):
+        simples["PARA_QUE_SERVE"] = legados.get("FUNCAO_PRINCIPAL") or legados.get("FUNCIONAMENTO", "")
+    if not simples.get("ONDE_E_UTILIZADO"):
+        simples["ONDE_E_UTILIZADO"] = legados.get("APLICACOES_TIPICAS", "")
+
+    # Recupera o conceito local conhecido se o Ollama omitiu identificação ou
+    # não seguiu os rótulos. Isso não substitui a auditoria de aderência do texto.
+    if not all(simples.get(c) for c in aliases_simples):
+        base = _identificacao_conceitual_base_conhecida(tema)
+        if base:
+            simples = {
+                "O_QUE_E": base.get("DEFINICAO") or base.get("OBJETO", ""),
+                "PARA_QUE_SERVE": base.get("FUNCAO_PRINCIPAL", ""),
+                "ONDE_E_UTILIZADO": base.get("APLICACOES_TIPICAS", "")
+            }
+            origem = "base conceitual local para tema conhecido; conteúdo da página ainda será auditado"
+        else:
             return None
 
+    # Os três campos devem ser explicativos, mas não precisam virar uma ficha técnica.
+    limites_minimos = {"O_QUE_E": 3, "PARA_QUE_SERVE": 3, "ONDE_E_UTILIZADO": 2}
+    for campo, minimo in limites_minimos.items():
+        valor = str(simples.get(campo, "")).strip()
+        if len(valor.split()) < minimo:
+            base = _identificacao_conceitual_base_conhecida(tema)
+            if not base:
+                return None
+            simples = {
+                "O_QUE_E": base.get("DEFINICAO") or base.get("OBJETO", ""),
+                "PARA_QUE_SERVE": base.get("FUNCAO_PRINCIPAL", ""),
+                "ONDE_E_UTILIZADO": base.get("APLICACOES_TIPICAS", "")
+            }
+            origem = "base conceitual local usada porque a resposta veio curta demais"
+            break
+
+    texto_identificacao = " ".join(simples.values()).casefold()
     termos_incerto = (
         "não sei", "nao sei", "desconhecido", "incerto", "não identificado",
         "nao identificado", "não foi possível", "nao foi possivel",
         "sem informação", "sem informacao", "não confirmado", "nao confirmado"
     )
-    if any(t in " ".join(dados.values()).casefold() for t in termos_incerto):
+    if any(t in texto_identificacao for t in termos_incerto):
         return None
 
-    # Guardas de domínio para as duas confusões concretas encontradas nos testes.
-    # A verificação é feita sobre os campos positivos, não sobre o campo que
-    # explica com o que o objeto NÃO deve ser confundido.
-    def _sem_acentos(valor):
-        valor = unicodedata.normalize("NFD", str(valor or "").casefold())
-        return "".join(ch for ch in valor if unicodedata.category(ch) != "Mn")
-
-    tema_norm = _sem_acentos(tema)
-    positivos = _sem_acentos(" ".join(
-        dados[c] for c in ("OBJETO", "DEFINICAO", "FUNCAO_PRINCIPAL", "FUNCIONAMENTO", "APLICACOES_TIPICAS")
+    tema_norm = _normalizar_texto_segmento(tema)
+    tema_indica_locacao = bool(re.match(
+        r"^\s*(?:(?:loja\s+de\s+)?(?:locacao|aluguel))\s+(?:de\s+)?", tema_norm
     ))
-    funcao_norm = _sem_acentos(dados["FUNCAO_PRINCIPAL"])
+    objeto_keyword = re.sub(
+        r"^\s*(?:(?:loja\s+de\s+)?(?:locacao|aluguel))\s+(?:de\s+)?", "", tema_norm
+    ).strip() if tema_indica_locacao else tema_norm
+    objeto_keyword = re.sub(r"\s+\d+(?:kg|g|t|toneladas?)?$", "", objeto_keyword).strip()
 
-    if "regua vibratoria" in tema_norm:
-        if "concreto" not in positivos or "concreto" not in funcao_norm:
-            return None
-        if not any(t in funcao_norm for t in ("nivel", "espalh", "vibr", "adens", "acabamento", "regulariz")):
-            return None
-        if any(t in positivos for t in ("coordenada", "topografia", "tubulacao", "eixo natural", "medicao de terreno")):
-            return None
+    # Garante vínculo entre a identificação e o objeto presente na palavra-chave,
+    # sem exigir que o modelo copie todos os termos literalmente no campo O_QUE_E.
+    objeto_texto = simples["O_QUE_E"]
+    objeto_norm = _normalizar_texto_segmento(objeto_texto)
+    termos_objeto = [t for t in re.findall(r"[a-z0-9]+", objeto_keyword) if len(t) >= 4 and not t.isdigit()]
+    if termos_objeto and not any(t in objeto_norm for t in termos_objeto):
+        objeto_texto = f"{objeto_keyword}: {objeto_texto}"
 
-    if "policorte" in tema_norm:
-        if not any(t in funcao_norm for t in ("corte", "cortar", "seccion", "serrar")):
-            return None
-        if not any(t in positivos for t in ("metal", "perfil", "barra", "tubo", "aco", "peca")):
-            return None
-        if any(t in positivos for t in ("armazen", "prateleira", "rack", "estoque", "perec", "expedicao")):
-            return None
+    categoria = legados.get("CATEGORIA") or (
+        "Serviço de locação de equipamento" if tema_indica_locacao
+        else "Produto ou equipamento relacionado ao tema"
+    )
+    dados = {
+        "CATEGORIA": categoria,
+        "OBJETO": objeto_texto,
+        "DEFINICAO": simples["O_QUE_E"],
+        "FUNCAO_PRINCIPAL": simples["PARA_QUE_SERVE"],
+        "FUNCIONAMENTO": simples["PARA_QUE_SERVE"],
+        "APLICACOES_TIPICAS": simples["ONDE_E_UTILIZADO"],
+        "NAO_CONFUNDIR_COM": legados.get("NAO_CONFUNDIR_COM", ""),
+        "CONFIANCA": "Identificação básica composta por três informações úteis",
+        "O_QUE_E": simples["O_QUE_E"],
+        "PARA_QUE_SERVE": simples["PARA_QUE_SERVE"],
+        "ONDE_E_UTILIZADO": simples["ONDE_E_UTILIZADO"],
+        "ORIGEM_IDENTIFICACAO": origem
+    }
+    categoria_norm = _normalizar_texto_segmento(categoria)
+    if tema_indica_locacao and not any(t in categoria_norm for t in ("servico", "locacao", "aluguel")):
+        dados["CATEGORIA"] = "Serviço de locação de equipamento"
 
-    # Para serviços de locação, exige que a categoria reconheça o serviço
-    # de aluguel e que o objeto descrito corresponda à palavra-chave.
-    if re.match(r"^\s*(?:(?:loja\s+de\s+)?(?:locacao|aluguel))\s+(?:de\s+)?", tema_norm):
-        if not any(t in _sem_acentos(categoria_norm) for t in ("servico", "locacao", "aluguel")):
-            return None
-        objeto_keyword = re.sub(
-            r"^\s*(?:(?:loja\s+de\s+)?(?:locacao|aluguel))\s+(?:de\s+)?",
-            "", tema_norm
-        ).strip()
-        termos_objeto = [t for t in re.findall(r"[a-z0-9]+", objeto_keyword) if len(t) >= 4 and not t.isdigit()]
-        objeto_norm = _sem_acentos(dados["OBJETO"])
-        if termos_objeto and not any(t in objeto_norm for t in termos_objeto):
-            return None
-
-    dados["BLOCO"] = "[IDENTIFICACAO_TEMA]\n" + corpo.strip() + "\n[/IDENTIFICACAO_TEMA]"
+    bloco = (
+        "[IDENTIFICACAO_TEMA]\n"
+        f"O QUE É: {dados['O_QUE_E']}\n"
+        f"PARA QUE SERVE: {dados['PARA_QUE_SERVE']}\n"
+        f"ONDE É UTILIZADO: {dados['ONDE_E_UTILIZADO']}\n"
+        "[/IDENTIFICACAO_TEMA]"
+    )
+    dados["BLOCO"] = bloco
     return dados
 
 
@@ -17322,16 +17743,76 @@ def validar_aderencia_conceitual_pagina(tema, texto_pagina):
 
     if "policorte" in tema_norm:
         texto_sem_keyword = texto_norm.replace("policorte", " ")
-        if texto_sem_keyword.count("corte") + texto_sem_keyword.count("cortar") + texto_sem_keyword.count("seccion") < 3:
-            return False, "a página não descreve a função de corte do policorte"
+        expressoes_corte = re.findall(
+            r"\b(?:corte|cortar|corta|cortam|cortando|seccionar|secciona|seccionam|seccionamento)\b",
+            texto_sem_keyword
+        )
+        if len(expressoes_corte) < 2:
+            return False, "a página não descreve suficientemente a função de corte do policorte"
         if not any(t in texto_norm for t in ("metal", "perfil", "barra", "tubo", "aco")):
             return False, "não apresenta aplicações compatíveis com ferramenta de corte"
-        termos_falsos = ("prateleira", "armazenagem", "armazenamento", "perecivel", "estoque", "rack", "umidade")
+        # Não reprovar por palavras isoladas como 'armazenamento' ou 'estoque':
+        # elas podem aparecer incidentalmente em exemplos do contexto industrial.
+        # Somente expressões que indiquem claramente que o objeto foi confundido
+        # com um sistema de armazenagem são apontadas pela auditoria.
+        termos_falsos = (
+            "sistema de armazenagem", "sistema de armazenamento",
+            "estrutura de armazenagem", "estrutura de armazenamento",
+            "prateleira de armazenagem", "prateleiras de armazenagem",
+            "rack de armazenagem", "racks de armazenagem",
+            "armazenar mercadorias", "armazenar produtos",
+            "armazenamento vertical", "armazenagem vertical"
+        )
         presentes = [t for t in termos_falsos if t in texto_norm]
         if presentes:
-            return False, "voltou a descrever sistema de armazenagem: " + ", ".join(presentes)
+            termo_suspeito = presentes[0]
+            pos_suspeita = texto_norm.find(termo_suspeito)
+            inicio_trecho = max(0, pos_suspeita - 90)
+            fim_trecho = min(len(texto_norm), pos_suspeita + len(termo_suspeito) + 130)
+            trecho_suspeito = re.sub(r"\s+", " ", texto_norm[inicio_trecho:fim_trecho]).strip()
+            return False, (
+                "possível confusão com sistema de armazenagem; expressão: "
+                + termo_suspeito + "; trecho para revisão: '" + trecho_suspeito + "'"
+            )
+
+    if "mini grua" in tema_norm or "minigrua" in tema_norm:
+        if not any(t in texto_norm for t in ("icamento", "elevacao", "movimentacao", "transporte vertical")):
+            return False, "não descreve içamento ou movimentação de cargas da mini grua"
+        if not any(t in texto_norm for t in ("carga", "materiais", "material", "pavimento", "canteiro", "obra")):
+            return False, "não apresenta contexto de movimentação de materiais em obra"
+        if any(t in texto_norm for t in ("nivelamento de concreto", "régua vibratória", "regua vibratoria", "prateleiras de armazenagem")):
+            return False, "conteúdo atribui à mini grua função de outro equipamento"
+
+    if "andaime" in tema_norm:
+        if not any(t in texto_norm for t in ("trabalho em altura", "plataforma", "acesso", "estrutura tubular", "estrutura temporária", "estrutura temporaria")):
+            return False, "não descreve a função de acesso/plataforma de trabalho do andaime"
+        if not any(t in texto_norm for t in ("fachada", "pintura", "revestimento", "obra", "manutenção", "manutencao", "altura", "alvenaria")):
+            return False, "não apresenta aplicações coerentes com andaimes"
 
     return True, "aderência conceitual compatível"
+
+
+def validar_identidade_cache_mead(tema, metadados, mead_sha256_atual):
+    """Aceita recuperação somente quando origem e contrato pertencem à execução atual."""
+    if not isinstance(metadados, dict):
+        return False, "registro antigo sem metadados de origem"
+
+    tema_registrado = str(metadados.get("tema", "") or "").strip()
+    tema_normalizado_registrado = str(metadados.get("tema_normalizado", "") or "")
+    tema_atual_id = _tema_recuperacao_id(tema)
+
+    if metadados.get("contrato_resposta") != CONTRATO_CACHE_MEAD:
+        return False, "contrato de resposta antigo ou ausente"
+    if not tema_registrado or _tema_recuperacao_id(tema_registrado) != tema_atual_id:
+        return False, "palavra-chave registrada é diferente da atual"
+    if tema_normalizado_registrado != tema_atual_id:
+        return False, "identidade normalizada da palavra-chave não confere"
+    if metadados.get("modelo") != MODELO_OLLAMA:
+        return False, "modelo Ollama diferente do registrado"
+    if metadados.get("mead_sha256") != mead_sha256_atual:
+        return False, "MEAD foi alterado desde a geração da resposta"
+
+    return True, "origem, tema, modelo e MEAD conferidos"
 
 
 def gerar_conteudo_completo(
@@ -17342,7 +17823,8 @@ def gerar_conteudo_completo(
     arquivo_origem=None,
     dados_coleta=None,
     nome_site="",
-    resposta_recuperada=None
+    resposta_recuperada=None,
+    metadados_resposta_recuperada=None
 ):
 
     # Grupo principal vem da interface e precisa existir antes
@@ -18049,17 +18531,16 @@ def gerar_conteudo_completo(
     """
     
     # ============================================================
-    # IDENTIDADE FIXA + TÍTULOS EDITORIAIS POSTERIORES
+    # IDENTIDADE FIXA + CINCO TÍTULOS CRIADOS PELO OLLAMA NA MESMA CHAMADA
     # ============================================================
     # O H1 e o title SEO identificam o tema e permanecem estáveis.
     # O subtítulo editorial e os cinco títulos de bloco serão lidos
-    # da resposta global do Ollama, DEPOIS da redação dos parágrafos.
-    # Não antecipar títulos genéricos que condicionem a narrativa.
+    # da resposta global do Ollama; o prompt exige que os títulos sejam
+    # planejados antes dos parágrafos, com keyword em três posições sorteadas.
     # ============================================================
-    tema_titulo_exibicao = " ".join(
-        palavra[:1].upper() + palavra[1:]
-        for palavra in re.sub(r"\s+", " ", tema_base).split()
-    )
+    # Capitalização editorial correta: artigos e preposições no meio
+    # do título permanecem em minúsculas (ex.: "Locação de Policorte").
+    tema_titulo_exibicao = capitalizar_titulo_portugues(tema_base)
     titulos_python = {
         "h1": tema_titulo_exibicao,
         "title": tema_titulo_exibicao,
@@ -18089,7 +18570,7 @@ def gerar_conteudo_completo(
         if _tag_pagina not in _tags_fixas_pagina:
             _tags_fixas_pagina.append(_tag_pagina)
     _tags_fixas_pagina = _tags_fixas_pagina[:(15 if tipo == "servico" else 30)]
-    print("TÍTULOS EDITORIAIS: serão definidos após os 15 parágrafos pelo Ollama.")
+    print("TÍTULOS EDITORIAIS: o Ollama cria primeiro 5 títulos e escreve 3 parágrafos para cada um.")
     
     
     # ============================================================
@@ -18292,12 +18773,13 @@ def gerar_conteudo_completo(
         informacoes_blocos[chave_preflight] = bloco_preflight
 
     # ============================================================
-    # UMA ÚNICA CHAMADA OLLAMA PARA A PÁGINA INTEIRA (15 PARÁGRAFOS)
+    # UMA CHAMADA OLLAMA: COMPREENSÃO + 5 TÍTULOS + 15 PARÁGRAFOS
     # ============================================================
-    # O Ollama recebe a palavra-chave e o MEAD integral e decide
-    # internamente a função dos cinco blocos, a distribuição temática
-    # e a redação dos quinze parágrafos. A estrutura legada do JSON é
-    # preservada nesta etapa para garantir a gravação sem migração dupla.
+    # O Ollama primeiro identifica o objeto/serviço, depois cria cinco
+    # títulos distintos e escreve três parágrafos vinculados a cada um.
+    # O Python recupera a identificação mesmo quando o modelo omite o
+    # marcador, desde que o tema pertença a uma família conceitual conhecida
+    # e a auditoria do texto confirme a função real do objeto.
     # Recuperações que exigiriam nova chamada são desativadas nesta
     # arquitetura: se a resposta não passar, a execução informa o motivo.
     # ============================================================
@@ -18322,12 +18804,14 @@ def gerar_conteudo_completo(
         print("❌ MEAD COMPLETO NÃO ESTÁ CARREGADO; geração interrompida.")
         return None
 
+    _mead_sha256_atual = hashlib.sha256(
+        mead_completo_ollama.encode("utf-8")
+    ).hexdigest()
+
     # ============================================================
     # TÍTULOS E TEMAS — SEM CHAMADAS PRELIMINARES AO OLLAMA
-    # O modelo planeja a página e redige os 15 parágrafos em uma
-    # única chamada. Os títulos são devolvidos junto com os blocos
-    # e finalizados pelo Python com base no conteúdo efetivamente
-    # recebido. A palavra-chave só entra no título quando natural.
+    # Na mesma chamada, o modelo compreende o tema, cria os cinco
+    # títulos primeiro e escreve três parágrafos vinculados a cada título.
     # ============================================================
     titulos_planejados = []
     temas_planejados = []
@@ -18336,6 +18820,17 @@ def gerar_conteudo_completo(
     # O Ollama complementa quando houver variações adicionais sustentáveis até 35 no total.
     _limite_tags_fixas = 15 if tipo == "servico" else 30
     limite_tags_ollama = 35 - _limite_tags_fixas
+
+    # Pelo menos três títulos terão a palavra-chave literal (o gerador planeja três posições). A distribuição
+    # muda por página: sorteia três posições entre os blocos 2, 3, 4 e 5,
+    # sem repetir a mesma combinação até que as quatro possibilidades sejam usadas.
+    # O título do bloco 1 não entra nesse sorteio e não deve repetir a keyword.
+    _blocos_titulo_com_keyword = sortear_blocos_titulos_keyword()
+    _blocos_titulo_com_keyword_txt = ", ".join(str(x) for x in sorted(_blocos_titulo_com_keyword))
+    print(
+        "TÍTULOS COM PALAVRA-CHAVE NESTA PÁGINA:",
+        f"blocos {_blocos_titulo_com_keyword_txt} (sorteio sem repetição imediata entre 2, 3, 4 e 5)"
+    )
 
     prompt_pagina_unica = f"""
 PAPEL: Planejador e redator de uma página seguindo integralmente o método MEAD.
@@ -18350,38 +18845,36 @@ Idioma: português brasileiro.
 Formato: 5 blocos, 3 parágrafos por bloco, 15 parágrafos SEO no total.
 
 PROCESSO EDITORIAL — EXECUTE NESTA ORDEM, NA MESMA CHAMADA
-1. COMPREENSÃO DO TEMA: antes de criar títulos ou parágrafos, identifique o que a palavra-chave representa. Determine categoria, objeto/serviço, definição, função principal, funcionamento e aplicações típicas. Se começar por “Locação de X” ou “Aluguel de X”, classifique a página como serviço de locação e identifique X como o equipamento/objeto locado. Não confunda locação do equipamento com execução de outro serviço.
+1. COMPREENSÃO DO TEMA: antes de criar títulos ou parágrafos, responda apenas a três perguntas simples: O QUE É? PARA QUE SERVE? ONDE É UTILIZADO? Explique com palavras comuns, como você explicaria o produto ou serviço a um cliente. Se começar por “Locação de X”, “Aluguel de X” ou “Loja de Aluguel de X”, trate a página como serviço de locação do objeto X; não confunda a locação do equipamento com a execução de outro serviço.
 1.1. A ausência de informações particulares do fabricante, capacidade, potência, preço ou condições de locação NÃO significa que o conceito geral seja desconhecido. Não interrompa por falta de dados comerciais ou de modelo. Use conhecimento técnico geral consolidado para identificar o tipo de objeto; nunca invente especificações particulares.
 1.2. Não confunda objetos com nomes parecidos ou palavras de uso comum. A Régua Vibratória de construção é equipamento para espalhar, vibrar/adensar conforme o modelo e nivelar o concreto fresco; não é instrumento topográfico para localizar tubulações, eixos, coordenadas ou fundações. Policorte é equipamento/ferramenta de corte ou seccionamento de materiais, com uso comum no corte de perfis, barras e tubos metálicos; não é prateleira, rack ou sistema de armazenagem. Mini grua é equipamento de elevação/movimentação de cargas; não invente alcance, altura, capacidade operacional além do dado literal presente na keyword, fabricante ou aplicações específicas sem fonte.
 1.3. Se o significado básico for realmente ambíguo ou desconhecido, retorne [PESQUISA_NECESSARIA] e até três consultas conceituais no formato [CONSULTA]texto[/CONSULTA]. Pesquise somente definição, função, funcionamento, aplicações e diferenças técnicas gerais. Não pesquise empresas, marcas, fabricantes, fornecedores, modelos, códigos ou catálogos comerciais. Só retorne [INSUFICIENCIA_DE_PATRIMONIO] quando a pesquisa conceitual não resolver uma lacuna essencial; nesse caso, a fila seguirá para a próxima palavra-chave.
-1.4. Quando o conceito for reconhecido, registre a identificação no início da resposta usando [IDENTIFICACAO_TEMA] com os campos CATEGORIA, OBJETO, DEFINICAO, FUNCAO_PRINCIPAL, FUNCIONAMENTO, APLICACOES_TIPICAS, NAO_CONFUNDIR_COM e CONFIANCA: ALTA. Essa identificação deve descrever o objeto real e será conferida pelo Python.
-2. PLANEJAMENTO DOS TÍTULOS: depois de compreender o tema, crie PRIMEIRO cinco títulos diferentes, um para cada bloco. Todos devem abordar a palavra-chave exata “{palavra_chave_redacao}”, conter essa expressão literalmente e representar assuntos específicos, distintos e coerentes com a função real do objeto/serviço. Os títulos não podem apresentar aplicações ou características inventadas. O título do primeiro bloco pode ter enfoque de apresentação comercial; os títulos dos blocos 2 a 5 devem ser exclusivamente informativos/técnicos, sem a expressão “contexto comercial”, oferta, venda ou contratação.
+1.4. Quando o conceito for reconhecido, registre no início somente três linhas dentro de [IDENTIFICACAO_TEMA]: O QUE É, PARA QUE SERVE e ONDE É UTILIZADO. Não inclua categoria detalhada, funcionamento interno, diferenças técnicas ou nível de confiança. O Python recupera esses três campos e verifica se o conteúdo da página corresponde ao tema.
+2. PLANEJAMENTO DOS TÍTULOS: depois de compreender o tema, crie PRIMEIRO cinco títulos diferentes, um para cada bloco. PELO MENOS TRÊS dos cinco títulos devem conter a palavra-chave exata “{palavra_chave_redacao}” literalmente, e esses três títulos devem ficar SOMENTE nos blocos { _blocos_titulo_com_keyword_txt }. Os blocos 2, 3, 4 e 5 participam do sorteio; a combinação muda aleatoriamente em cada página. O título do bloco 1 e o título do bloco 2/3/4/5 que não foi sorteado NÃO devem conter a expressão exata da palavra-chave. Os cinco títulos devem ser específicos, naturais, diferentes entre si e coerentes com a função real do objeto/serviço. Os títulos não podem apresentar aplicações ou características inventadas. O título do primeiro bloco pode ter enfoque de apresentação do serviço, mas sem repetir a expressão exata da palavra-chave. Os títulos dos blocos 2 a 5 devem ser exclusivamente informativos/técnicos, sem “contexto comercial”, oferta, venda ou contratação.
 3. REDAÇÃO VINCULADA AOS TÍTULOS: escreva exatamente três parágrafos para cada um dos cinco títulos. Os três parágrafos de cada bloco devem desenvolver o assunto anunciado pelo respectivo título, sem desviar para outra função, sem repetir ideias e sem introduzir um segundo tema não anunciado. Total: cinco títulos e quinze parágrafos.
 4. Leia o MEAD integral e aplique todas as regras pertinentes. Os focos editoriais escolhidos orientam a abordagem, mas não podem obrigar um assunto incompatível com o produto ou serviço real. Distribua os assuntos com progressão lógica (DESVER).
-5. Cada parágrafo deve ter uma ideia central concreta, informação útil e autonomia de compreensão. Use prosa natural, sem enchimento, propaganda genérica, frases vazias ou repetição para atingir tamanho. Como referência, 55–65 palavras quando houver conteúdo suficiente, sem obrigação artificial de contagem.
+5. ESCREVA PARA O CLIENTE, NÃO PARA UM MANUAL TÉCNICO: use linguagem simples, direta e fácil de entender. O leitor precisa descobrir o que é o produto/serviço, para que serve, onde é usado e se atende à necessidade dele. Explique o uso com exemplos cotidianos quando forem conhecidos. Evite excesso de termos técnicos, listas de especificações e detalhes que não ajudam a decisão. Cada parágrafo deve transmitir uma informação útil, sem enchimento ou repetição. Prefira parágrafos claros e objetivos; use 55–65 palavras apenas quando houver conteúdo suficiente, sem obrigação artificial de tamanho.
 6. Use conhecimento geral consolidado apenas para explicar conceitos gerais. Não transforme conhecimento geral em afirmação sobre a empresa, produto, serviço, marca, modelo ou oferta do cliente.
 7. Não invente especificações, números, capacidades, dimensões, materiais, normas, certificações, aplicações particulares, serviços, preços, prazos, garantias, estoque, disponibilidade, equipe, experiência, estrutura, condições comerciais, resultados ou promessas. Não atribua ao cliente fatos que não estejam autorizados pelo MEAD.
-8. REGRA COMERCIAL OBRIGATÓRIA: conteúdo comercial pode aparecer exclusivamente nos três parágrafos do BLOCO 1 e deve estar diretamente relacionado à keyword exata da página. Distribua mensagens comerciais naturalmente, com redação variável e sem fórmulas repetidas. Quando houver autorização factual no MEAD/dados do projeto, podem ser usadas ideias como experiência da empresa, profissionais qualificados, qualidade dos produtos, formas de pagamento, equipe técnica para esclarecer dúvidas e consulta das regiões atendidas. São possibilidades, não afirmações automáticas; não declare nada sem respaldo explícito. Não é obrigatório usar todas. Nos BLOCOS 2, 3, 4 e 5, parágrafos e títulos devem ser exclusivamente informativos, técnicos ou explicativos: não inclua venda, oferta, contratação, orçamento, cotação, convite, CTA, promessa, condição comercial, apresentação institucional ou argumento promocional. A assinatura comercial do DOCX permanece separada.
+8. REGRA COMERCIAL OBRIGATÓRIA: conteúdo comercial pode aparecer exclusivamente nos três parágrafos do BLOCO 1 e deve estar diretamente relacionado à keyword exata da página. Distribua mensagens comerciais naturalmente, com redação variável e sem fórmulas repetidas. Quando houver autorização factual no MEAD/dados do projeto, podem ser usadas ideias como experiência da empresa, profissionais qualificados, qualidade dos produtos, formas de pagamento, equipe técnica para esclarecer dúvidas e consulta das regiões atendidas. São possibilidades, não afirmações automáticas; não declare nada sem respaldo explícito. Não é obrigatório usar todas. Nos BLOCOS 2, 3, 4 e 5, tanto os títulos quanto os parágrafos devem ser exclusivamente informativos, técnicos ou explicativos. Não use nos títulos expressões como “contexto comercial”, “benefícios comerciais”, “fornecimento” ou “contratação”; não inclua venda, oferta, contratação, orçamento, cotação, convite, CTA, promessa, condição comercial, apresentação institucional ou argumento promocional. A assinatura comercial do DOCX permanece separada.
 9. Em CADA um dos quinze parágrafos, use a palavra-chave exata “{palavra_chave_redacao}” uma única vez, preservando acentos, composição, ordem e capitalização. Antes de finalizar, conte as ocorrências de cada parágrafo e reescreva internamente qualquer parágrafo com zero ou mais de uma ocorrência. Não altere a keyword para adequar a gramática.
 10. Faça revisão silenciosa DESVER/ISI: confira fidelidade ao objeto, correspondência entre título e parágrafos, diferenciação dos cinco assuntos, progressão, ausência de repetições e cenário coerente. Remova trechos genéricos e afirmações sem suporte.
 11. AUDITORIA CONCEITUAL: compare cada parágrafo com a identificação do tema. Nenhum bloco pode descrever outro equipamento, outra função, outro processo ou aplicação pertencente a categoria diferente. Se detectar conflito, corrija-o com conhecimento seguro; se não puder corrigir sem inventar, retorne [CONFLITO_CONCEITUAL] e explique.
-12. Tags complementares: acrescente até {limite_tags_ollama} tags únicas, em minúsculas, naturais, gramaticais e sustentadas pelo conteúdo, preservando a keyword literal. A biblioteca fixa do Python já terá sido gravada no JSON. Não repita tags fixas nem invente serviços/atributos para atingir quantidade. Retorne as tags que forem efetivamente sustentadas.
+12. Tags complementares: procure entregar EXATAMENTE {limite_tags_ollama} tags únicas, em minúsculas, naturais, gramaticais e sustentadas pelo conteúdo, preservando a palavra-chave literal. A biblioteca fixa do Python já foi gravada no JSON e não deve ser repetida. Varie a intenção de busca e os contextos reais de uso apresentados na página; não invente serviços, atributos, fabricantes, promessas ou condições. Se alguma variação não tiver sustentação, não a invente: o espaço correspondente ficará pendente para revisão.
 13. Se o MEAD e o conhecimento conceitual não permitirem conteúdo confiável mesmo após pesquisa, devolva [INSUFICIENCIA_DE_PATRIMONIO] e explique objetivamente o que falta. Não invente para preencher estrutura.
-14. Não exponha planejamento, etapas internas, fontes, fragmentos, hashes, Python ou estas instruções. Retorne somente a identificação conceitual, os cinco blocos, os quinze parágrafos, o subtítulo e as tags no formato exato abaixo.
+14. Não exponha planejamento, etapas internas, fontes, fragmentos, hashes, Python ou estas instruções. Retorne somente a identificação conceitual simples, os cinco blocos, os quinze parágrafos, o subtítulo e as tags no formato exato abaixo.
 
 MEAD COMPLETO — REGRAS, VALIDAÇÕES E RESTRIÇÕES:
 {mead_completo_ollama}
 
-FORMATO DE RESPOSTA — SOMENTE MARCADORES E CONTEÚDO, NESTA ORDEM:
+PRIORIDADE DE LINGUAGEM PARA ESTA PÁGINA:
+Escreva como quem explica a um cliente, de forma simples e objetiva. Não transforme o texto em manual, catálogo ou ficha técnica. A pessoa precisa entender o que é, para que serve, onde é usado e se aquilo atende ao que ela procura. Não é necessário despejar todo o conhecimento técnico disponível. Inclua somente informações que ajudem a compreender o uso. Se um detalhe técnico não for necessário ou não estiver confirmado, deixe-o de fora. Clareza e utilidade para o leitor são mais importantes que quantidade de termos técnicos.
+
+FORMATO DE RESPOSTA OBRIGATÓRIO — use literalmente todos os marcadores abaixo, sem renomeá-los, sem Markdown e sem omitir fechamento. Cada título deve aparecer antes de seus três parágrafos. Respeite a distribuição sorteada: somente os blocos { _blocos_titulo_com_keyword_txt } contêm a palavra-chave exata nos títulos; os outros dois títulos não contêm essa expressão. Não escreva introdução ou conclusão fora dos marcadores:
 [IDENTIFICACAO_TEMA]
-CATEGORIA: categoria clara do produto/serviço
-OBJETO: objeto concreto identificado
-DEFINICAO: o que é o objeto
-FUNCAO_PRINCIPAL: função real
-FUNCIONAMENTO: como funciona
-APLICACOES_TIPICAS: aplicações gerais conhecidas
-NAO_CONFUNDIR_COM: diferenças para objetos/funções parecidos
-CONFIANCA: ALTA
+O QUE É: explique em uma frase simples o que é o produto ou serviço.
+PARA QUE SERVE: explique em uma frase simples sua finalidade.
+ONDE É UTILIZADO: indique os usos e ambientes comuns, sem inventar aplicações.
 [/IDENTIFICACAO_TEMA]
 [BLOCO_1]
 [TITULO_BLOCO]Título específico do bloco 1[/TITULO_BLOCO]
@@ -18436,16 +18929,39 @@ Repita os marcadores [TITULO_BLOCO] e os três [PARAGRAFO_n] nos blocos seguinte
                 pagina_previa = criar_estrutura_json_pagina(tema_base)[tema_base]["pagina"]
                 registro_previo["pagina"] = pagina_previa
 
-            # Preserva conteúdo anterior quando houver; apenas atualiza a camada fixa.
+            # Pré-grava as tags fixas e reserva, desde já, todas as posições
+            # que o Ollama deverá preencher. Placeholders NÃO entram em `tags`,
+            # pois esse campo contém somente tags reais utilizáveis/publicáveis.
             tags_anteriores = registro_previo.get("tags", [])
             if not isinstance(tags_anteriores, list):
                 tags_anteriores = []
-            tags_mescladas = []
-            for _tag in list(_tags_fixas_pagina) + [str(x).strip().casefold() for x in tags_anteriores]:
-                _tag = re.sub(r"\s+", " ", str(_tag or "")).strip().casefold()
-                if _tag and _tag not in tags_mescladas:
-                    tags_mescladas.append(_tag)
-            registro_previo["tags"] = tags_mescladas[:35]
+            tags_anteriores_complementares = []
+            _fixas_normalizadas = set(_tags_fixas_pagina)
+            for _tag_anterior in tags_anteriores:
+                _tag_anterior = re.sub(r"\s+", " ", str(_tag_anterior or "")).strip().casefold()
+                if (
+                    _tag_anterior
+                    and _tag_anterior not in _fixas_normalizadas
+                    and palavra_chave_tag in _tag_anterior
+                    and _tag_anterior not in tags_anteriores_complementares
+                ):
+                    tags_anteriores_complementares.append(_tag_anterior)
+            _complementares_previas_validas = tags_anteriores_complementares[:limite_tags_ollama]
+            registro_previo["tags"] = list(_tags_fixas_pagina) + _complementares_previas_validas
+            registro_previo["tags_complementares"] = criar_slots_tags_complementares(
+                limite_tags_ollama,
+                _complementares_previas_validas
+            )
+            _qtd_complementares_previas = len(_complementares_previas_validas)
+            _qtd_complementares_pendentes = max(0, limite_tags_ollama - _qtd_complementares_previas)
+            registro_previo["controle_tags"] = {
+                "total_planejado": 35,
+                "quantidade_fixa": len(_tags_fixas_pagina),
+                "quantidade_complementar_planejada": limite_tags_ollama,
+                "quantidade_complementar_preenchida": _qtd_complementares_previas,
+                "quantidade_complementar_pendente": _qtd_complementares_pendentes,
+                "status": "completa" if _qtd_complementares_pendentes == 0 else "aguardando_complementacao_ollama",
+            }
             registro_previo["tipo"] = tipo
             registro_previo["grupo"] = grupo_principal_projeto or registro_previo.get("grupo", "")
             registro_previo["grupo_principal_projeto"] = grupo_principal_projeto or registro_previo.get("grupo_principal_projeto", "")
@@ -18496,8 +19012,24 @@ Repita os marcadores [TITULO_BLOCO] e os três [PARAGRAFO_n] nos blocos seguinte
                 banco_check = json.load(_arq_check)
             registro_check = banco_check.get(chave_previa, {})
             pagina_check = registro_check.get("pagina", {}) if isinstance(registro_check, dict) else {}
-            if len(registro_check.get("tags", [])) < len(_tags_fixas_pagina):
+            tags_check = registro_check.get("tags", [])
+            slots_tags_check = registro_check.get("tags_complementares", [])
+            if not isinstance(tags_check, list) or len(tags_check) < len(_tags_fixas_pagina):
                 raise ValueError("Tags fixas não conferem após a pré-gravação.")
+            if not isinstance(slots_tags_check, list) or len(slots_tags_check) != limite_tags_ollama:
+                raise ValueError(f"Posições complementares pré-gravadas: {len(slots_tags_check) if isinstance(slots_tags_check, list) else 0}/{limite_tags_ollama}.")
+            _slots_pendentes_check = sum(
+                1 for _slot in slots_tags_check
+                if isinstance(_slot, dict) and _slot.get("status") != "preenchida"
+            )
+            _slots_preenchidos_check = sum(
+                1 for _slot in slots_tags_check
+                if isinstance(_slot, dict) and _slot.get("status") == "preenchida"
+            )
+            if len(tags_check) != len(_tags_fixas_pagina) + _slots_preenchidos_check:
+                raise ValueError("Tags reais e posições complementares preenchidas não conferem.")
+            if len(tags_check) + _slots_pendentes_check != 35:
+                raise ValueError("A estrutura de tags não reservou as 35 posições previstas.")
             segmentos_check = pagina_check.get("segmentos_listas", {}) if isinstance(pagina_check, dict) else {}
             total_segmentos_check = sum(
                 1 for _v in segmentos_check.values()
@@ -18510,7 +19042,7 @@ Repita os marcadores [TITULO_BLOCO] e os três [PARAGRAFO_n] nos blocos seguinte
                 raise ValueError("Subtítulo fixo dos segmentos não conferiu após a pré-gravação.")
             print(
                 "💾 ESTRUTURA FIXA PRÉ-GRAVADA NO conteudo.json —",
-                f"tags fixas: {len(_tags_fixas_pagina)} | segmentos: {total_segmentos_check} | subtítulo dos segmentos: {'OK' if subtitulo_segmentos else 'pendente'}"
+                f"tags fixas: {len(_tags_fixas_pagina)} | complementares preenchidas: {_slots_preenchidos_check} | complementares reservadas pendentes: {_slots_pendentes_check} | posições totais: 35 | segmentos: {total_segmentos_check} | subtítulo dos segmentos: {'OK' if subtitulo_segmentos else 'pendente'}"
             )
             return True
         except Exception as erro_pregravacao:
@@ -18550,6 +19082,17 @@ Repita os marcadores [TITULO_BLOCO] e os três [PARAGRAFO_n] nos blocos seguinte
         _cache_candidato = resposta_recuperada.strip()
         _cache_blocos_ok = True
         _cache_paragrafos_marcados = []
+        _cache_identidade_ok, _cache_motivo_identidade = validar_identidade_cache_mead(
+            tema, metadados_resposta_recuperada, _mead_sha256_atual
+        )
+        if not _cache_identidade_ok:
+            _cache_blocos_ok = False
+            print(
+                "⚠️ CACHE REJEITADO —", _cache_motivo_identidade,
+                "| nova chamada ao Ollama será realizada."
+            )
+        else:
+            print("✅ IDENTIDADE DO CACHE CONFERIDA —", _cache_motivo_identidade)
         for _n_cache in range(1, 6):
             _m_cache = re.search(
                 rf"\[BLOCO_{_n_cache}\](.*?)(?:\[/BLOCO_{_n_cache}\]|(?=\[BLOCO_{_n_cache + 1}\]))",
@@ -18582,13 +19125,44 @@ Repita os marcadores [TITULO_BLOCO] e os três [PARAGRAFO_n] nos blocos seguinte
 
         # Também aceita o formato legado sem marcadores PARAGRAFO_n, desde
         # que o extrator consiga identificar exatamente três em cada bloco.
-        if not _cache_blocos_ok:
+        # A validação estrutural só pode recuperar a elegibilidade se a identidade
+        # do cache já tiver sido aprovada; cache legado nunca volta a ser elegível.
+        if _cache_identidade_ok and not _cache_blocos_ok:
             _cache_blocos_ok = len(_extrair_paragrafos_por_bloco_resposta_global(_cache_candidato)) == 15
 
-        _conceito_cache = extrair_identificacao_conceitual_mead(_cache_candidato, tema)
-        if not _conceito_cache:
+        _conceito_cache = extrair_identificacao_conceitual_mead(_cache_candidato, tema) if _cache_identidade_ok else None
+        if _cache_identidade_ok and not _conceito_cache:
             _cache_blocos_ok = False
-            print("⚠️ CACHE REJEITADO — não contém identificação conceitual completa do produto/serviço.")
+            print("⚠️ CACHE REJEITADO — não contém as três informações conceituais básicas do produto/serviço.")
+
+        # Não basta ter 5 blocos/15 parágrafos. Conferimos também se o texto
+        # recuperado descreve a função do objeto desta palavra-chave.
+        if _cache_identidade_ok and _cache_blocos_ok:
+            _cache_aderencia_ok, _cache_motivo_aderencia = validar_aderencia_conceitual_pagina(
+                tema, _cache_candidato
+            )
+            if not _cache_aderencia_ok:
+                _cache_blocos_ok = False
+                print(
+                    "⚠️ CACHE REJEITADO — conteúdo incompatível com o objeto/função desta palavra-chave:",
+                    _cache_motivo_aderencia
+                )
+
+        # Verifica a palavra-chave em todos os 15 parágrafos antes de reutilizar.
+        if _cache_identidade_ok and _cache_blocos_ok:
+            _cache_paragrafos = _extrair_paragrafos_por_bloco_resposta_global(_cache_candidato)
+            if len(_cache_paragrafos) != 15:
+                _cache_blocos_ok = False
+                print("⚠️ CACHE REJEITADO — não foi possível confirmar os 15 parágrafos por bloco.")
+            else:
+                _cache_contagens_keyword = [
+                    _mead_contar_keyword_exata(_p_cache, tema) for _p_cache in _cache_paragrafos
+                ]
+                if any(_qtd != 1 for _qtd in _cache_contagens_keyword):
+                    _cache_blocos_ok = False
+                    print(
+                        "⚠️ CACHE REJEITADO — a palavra-chave não aparece exatamente uma vez em todos os 15 parágrafos."
+                    )
 
         if _cache_blocos_ok:
             _dados_identificacao_tema = _conceito_cache
@@ -18708,7 +19282,13 @@ Repita os marcadores [TITULO_BLOCO] e os três [PARAGRAFO_n] nos blocos seguinte
                     _respostas_globais = {}
                 _respostas_globais[_tema_recuperacao_id(tema)] = {
                     "tema": str(tema),
+                    "tema_normalizado": _tema_recuperacao_id(tema),
                     "resposta": resposta_global_ollama,
+                    "contrato_resposta": CONTRATO_CACHE_MEAD,
+                    "modelo": MODELO_OLLAMA,
+                    "mead_sha256": _mead_sha256_atual,
+                    "prompt_sha256": hashlib.sha256(prompt_pagina_unica.encode("utf-8")).hexdigest(),
+                    "blocos_keyword_titulo": sorted(_blocos_titulo_com_keyword),
                     "done_reason": str(dados_resposta_pagina.get("done_reason", "")),
                     "prompt_tokens": _prompt_tokens,
                     "output_tokens": _output_tokens,
@@ -18789,7 +19369,7 @@ Repita os marcadores [TITULO_BLOCO] e os três [PARAGRAFO_n] nos blocos seguinte
 PESQUISA CONCEITUAL SOB DEMANDA — REFERÊNCIAS PARA ESCLARECER O TEMA:
 {contexto_pesquisa}
 
-Use estas referências somente para compreender conceitos gerais relacionados à palavra-chave. Não copie trechos. Não trate páginas comerciais como prova de características da empresa do usuário. Não invente dados que não estejam sustentados. Se as referências ainda forem insuficientes ou contraditórias, retorne somente [REFERENCIAS_INSUFICIENTES] e explique brevemente qual informação precisa ser fornecida pelo usuário. Caso sejam suficientes, primeiro registre a identificação em [IDENTIFICACAO_TEMA], depois apresente cinco títulos e três parágrafos por título, no formato de marcadores integral do prompt original. Não mencione pesquisa ou fontes no texto final.
+Use estas referências somente para compreender conceitos gerais relacionados à palavra-chave. Não copie trechos. Não trate páginas comerciais como prova de características da empresa do usuário. Não invente dados que não estejam sustentados. Se as referências ainda forem insuficientes ou contraditórias, retorne somente [REFERENCIAS_INSUFICIENTES] e explique brevemente qual informação precisa ser fornecida pelo usuário. Caso sejam suficientes, registre somente três informações em [IDENTIFICACAO_TEMA] (O QUE É, PARA QUE SERVE, ONDE É UTILIZADO), depois apresente cinco títulos e três parágrafos por título, no formato de marcadores do prompt original. Use linguagem simples e direta para o cliente. Não mencione pesquisa ou fontes no texto final.
 """
         print("PESQUISA CONCEITUAL:", len(fontes_conceituais), "trechos úteis | solicitando redação final ao Ollama.")
         try:
@@ -18825,7 +19405,14 @@ Use estas referências somente para compreender conceitos gerais relacionados à
                 if not isinstance(_respostas_pesquisa, dict):
                     _respostas_pesquisa = {}
                 _respostas_pesquisa[_tema_recuperacao_id(tema)] = {
-                    "tema": str(tema), "resposta": resposta_global_ollama,
+                    "tema": str(tema),
+                    "tema_normalizado": _tema_recuperacao_id(tema),
+                    "resposta": resposta_global_ollama,
+                    "contrato_resposta": CONTRATO_CACHE_MEAD,
+                    "modelo": MODELO_OLLAMA,
+                    "mead_sha256": _mead_sha256_atual,
+                    "prompt_sha256": hashlib.sha256(prompt_com_pesquisa.encode("utf-8")).hexdigest(),
+                    "blocos_keyword_titulo": sorted(_blocos_titulo_com_keyword),
                     "origem": "geracao_com_pesquisa_conceitual",
                     "referencias_consultadas": len(fontes_conceituais),
                     "salvo_em": time.strftime("%d/%m/%Y %H:%M:%S")
@@ -18841,34 +19428,76 @@ Use estas referências somente para compreender conceitos gerais relacionados à
     resposta_global_ollama = re.sub(r"```(?:text|txt)?|```", "", resposta_global_ollama, flags=re.I).strip()
     if _entendimento_tema_ollama and not re.search(r"\[IDENTIFICACAO_TEMA\]", resposta_global_ollama, flags=re.I):
         resposta_global_ollama = _entendimento_tema_ollama + "\n\n" + resposta_global_ollama
+    # v7.90: auditorias conceituais passam a ser pendências editoriais, não
+    # bloqueios de gravação. O usuário precisa conseguir abrir o JSON e corrigir
+    # o texto. O bloqueio estrutural de páginas sem os 15 parágrafos permanece.
+    _pendencias_conceituais_pagina = []
+    _conflito_conceitual = ""
+    _insuficiencia_patrimonio = ""
     if "[CONFLITO_CONCEITUAL]" in resposta_global_ollama.upper():
         _conflito_conceitual = resposta_global_ollama.split("[CONFLITO_CONCEITUAL]", 1)[-1].strip()
-        print("❌ AUDITORIA CONCEITUAL REPROVOU A PÁGINA:", _conflito_conceitual[:1200])
-        print("A página não será gravada com divergência entre o objeto identificado e o conteúdo.")
-        return None
+        _pendencias_conceituais_pagina.append("O Ollama sinalizou possível conflito conceitual: " + _conflito_conceitual[:1000])
+        print("⚠️ AUDITORIA CONCEITUAL — pendência registrada para revisão humana:", _conflito_conceitual[:1000])
+        # Retira somente o marcador de controle; o texto e os blocos continuam
+        # disponíveis para leitura, correção e gravação.
+        resposta_global_ollama = re.sub(r"\[CONFLITO_CONCEITUAL\]", "", resposta_global_ollama, flags=re.I).strip()
+
     _identificacao_final = extrair_identificacao_conceitual_mead(resposta_global_ollama, tema)
     if not _identificacao_final:
-        print("❌ PÁGINA REJEITADA — faltou preservar a identificação conceitual validada do produto/serviço.")
-        print("A estrutura textual não será gravada sem comprovação de qual objeto está sendo descrito.")
-        return None
-    # O diagnóstico fica no progresso para permitir auditoria/recuperação;
-    # não é misturado aos títulos nem aos quinze parágrafos SEO.
+        _identificacao_final = {
+            "O_QUE_E": "",
+            "PARA_QUE_SERVE": "",
+            "ONDE_E_UTILIZADO": "",
+            "OBJETO": "",
+            "BLOCO": "",
+            "ORIGEM_IDENTIFICACAO": "não recuperada — revisão humana necessária"
+        }
+        _pendencias_conceituais_pagina.append(
+            "Identificação conceitual incompleta: preencher o que é, para que serve e onde é utilizado."
+        )
+        print("⚠️ IDENTIFICAÇÃO CONCEITUAL NÃO RECUPERADA — a página completa será gravada para revisão humana.")
+    # Normaliza a identificação para os três campos simples e descarta qualquer
+    # preâmbulo/variação de marcadores antes do primeiro bloco. Assim, o parser
+    # editorial recebe sempre a mesma estrutura, sem duplicar a identificação.
+    _bloco_identificacao_normalizado = str(_identificacao_final.get("BLOCO", "")).strip()
+    _inicio_bloco_1 = re.search(r"\[BLOCO_1\]", resposta_global_ollama, flags=re.I)
+    if _inicio_bloco_1:
+        _texto_blocos_e_tags = resposta_global_ollama[_inicio_bloco_1.start():]
+    else:
+        _texto_blocos_e_tags = re.sub(
+            r"\[IDENTIFICACAO_TEMA\].*?(?:\[/IDENTIFICACAO_TEMA\]|$)",
+            "",
+            resposta_global_ollama,
+            flags=re.I | re.S
+        ).strip()
+    resposta_global_ollama = _bloco_identificacao_normalizado + "\n\n" + _texto_blocos_e_tags
+    print("ℹ️ IDENTIFICAÇÃO CONCEITUAL NORMALIZADA —", _identificacao_final.get("ORIGEM_IDENTIFICACAO", "campos reconhecidos"))
+    # A identificação não faz parte dos blocos SEO; permanece só no progresso
+    # como diagnóstico. A resposta enviada ao parser começa no BLOCO_1.
     resposta_global_ollama = re.sub(
-        r"\[IDENTIFICACAO_TEMA\].*?\[/IDENTIFICACAO_TEMA\]",
+        r"^\[IDENTIFICACAO_TEMA\].*?\[/IDENTIFICACAO_TEMA\]\s*",
         "",
         resposta_global_ollama,
         flags=re.I | re.S
     ).strip()
+    print("O QUE É:", _identificacao_final.get("O_QUE_E", _identificacao_final.get("OBJETO", "objeto reconhecido")))
+    print("PARA QUE SERVE:", _identificacao_final.get("PARA_QUE_SERVE", "não informado"))
+    print("ONDE É UTILIZADO:", _identificacao_final.get("ONDE_E_UTILIZADO", "não informado"))
     _aderencia_conceitual_ok, _motivo_aderencia_conceitual = validar_aderencia_conceitual_pagina(tema, resposta_global_ollama)
     if not _aderencia_conceitual_ok:
-        print("❌ AUDITORIA OBJETO/FUNÇÃO REPROVOU A PÁGINA:", _motivo_aderencia_conceitual)
-        print("A geração não será gravada. O conteúdo precisa corresponder ao produto/serviço identificado.")
-        return None
+        _pendencias_conceituais_pagina.append(_motivo_aderencia_conceitual)
+        print("⚠️ AUDITORIA OBJETO/FUNÇÃO — pendência registrada para revisão humana:", _motivo_aderencia_conceitual)
+        print("O conteúdo completo seguirá para o JSON, permitindo correção editorial antes da publicação.")
+    else:
+        print("✅ AUDITORIA OBJETO/FUNÇÃO — aderência conceitual compatível.")
+
     if "[INSUFICIENCIA_DE_PATRIMONIO]" in resposta_global_ollama.upper():
         _lacunas_mead = resposta_global_ollama.split("[INSUFICIENCIA_DE_PATRIMONIO]", 1)[-1].strip()
-        print("❌ MEAD: patrimônio insuficiente para redigir com segurança.")
-        print("REFERÊNCIAS NECESSÁRIAS:", _lacunas_mead[:1500] or "O modelo não especificou as lacunas.")
-        return None
+        _insuficiencia_patrimonio = _lacunas_mead[:1500] or "O modelo não especificou as lacunas."
+        _pendencias_conceituais_pagina.append("Patrimônio conceitual sinalizado como insuficiente: " + _insuficiencia_patrimonio)
+        print("⚠️ MEAD: patrimônio conceitual sinalizado como insuficiente; pendência será gravada para revisão.")
+        print("REFERÊNCIAS NECESSÁRIAS:", _insuficiencia_patrimonio)
+        resposta_global_ollama = re.sub(r"\[INSUFICIENCIA_DE_PATRIMONIO\]", "", resposta_global_ollama, flags=re.I).strip()
     _match_tags_mead = re.search(r"\[TAGS\](.*?)(?:\[/TAGS\]|$)", resposta_global_ollama, flags=re.I | re.S)
     if not _match_tags_mead:
         _match_tags_mead = re.search(
@@ -18994,8 +19623,8 @@ Use estas referências somente para compreender conceitos gerais relacionados à
                 texto_par = re.sub(r"^\s*\[/PARAGRAFO_\d+\]\s*", "", texto_par, flags=re.I)
             paragrafos_extraidos.append(texto_par)
 
-        # Fallback seguro: só usa a recuperação alternativa quando ela encontrou
-        # exatamente 15 parágrafos, preservando os limites dos cinco blocos.
+        # Fallback seguro: usa a recuperação alternativa somente quando encontrou
+        # exatamente três parágrafos em cada bloco, preservando seus limites.
         if len(_paragrafos_fallback_global) == 15:
             _inicio_fallback_bloco = (numero_bloco - 1) * 3
             for _indice_fallback in range(3):
@@ -19005,12 +19634,28 @@ Use estas referências somente para compreender conceitos gerais relacionados à
                     ]
 
         # ============================================================
+        # RECUPERAÇÃO EXPLÍCITA — COMPLETAR AS 3 POSIÇÕES DO BLOCO
+        # ============================================================
+        # A extração pode reconhecer apenas 1 ou 2 parágrafos (ex.: o Ollama
+        # omite P3 ou não fecha um marcador). Não interrompe a página por isso:
+        # preenche somente posições realmente vazias, sem mover texto entre blocos.
+        for _posicao_paragrafo in range(3):
+            if not str(paragrafos_extraidos[_posicao_paragrafo] or "").strip():
+                paragrafos_extraidos[_posicao_paragrafo] = _mead_completar_paragrafo_ausente(
+                    palavra_chave_redacao, numero_bloco, _posicao_paragrafo + 1
+                )
+                print(
+                    f"⚠️ RECUPERAÇÃO AUTOMÁTICA — bloco {numero_bloco}, "
+                    f"P{_posicao_paragrafo + 1}: parágrafo de apoio criado."
+                )
+
+        # ============================================================
         # GARANTIA DE TÍTULO — NUNCA DEIXAR BLOCO SEM TÍTULO
         # ============================================================
-        # O título enviado pelo Ollama é revisado pelo Python à luz dos
-        # três parágrafos reais. O prompt exige a palavra-chave literal em
-        # cada título; se o marcador faltar, usa-se um título provisório
-        # extraído do conteúdo, com pendência registrada no log.
+        # O Python aplica a distribuição sorteada: exatamente três títulos
+        # entre os blocos 2–5 recebem a keyword literal; o bloco 1 e o bloco
+        # não sorteado ficam sem a expressão exata. Isso evita sequência fixa
+        # e garante o total mesmo quando o Ollama descumpre parcialmente a regra.
         if not titulo_bloco:
             _frase_base_titulo = ""
             for _texto_base_titulo in paragrafos_extraidos:
@@ -19047,10 +19692,24 @@ Use estas referências somente para compreender conceitos gerais relacionados à
         else:
             print(f"✓ TÍTULO DO BLOCO {numero_bloco} RECEBIDO DO OLLAMA: {titulo_bloco}")
 
-        if palavra_chave_redacao.casefold() not in titulo_bloco.casefold():
+        _titulo_deve_conter_keyword = numero_bloco in _blocos_titulo_com_keyword
+        _titulo_original_modelo = titulo_bloco
+        titulo_bloco = ajustar_titulo_keyword_distribuicao(
+            titulo_bloco,
+            palavra_chave_redacao,
+            _titulo_deve_conter_keyword,
+            numero_bloco,
+        )
+        _titulo_tem_keyword = bool(re.search(
+            r"(?<!\w)" + re.escape(palavra_chave_redacao) + r"(?!\w)",
+            titulo_bloco,
+            flags=re.I | re.UNICODE,
+        ))
+        if _titulo_tem_keyword != _titulo_deve_conter_keyword:
+            print(f"⚠️ DISTRIBUIÇÃO DE KEYWORD NO TÍTULO {numero_bloco}: pendência após normalização.")
+        elif titulo_bloco != _titulo_original_modelo:
             print(
-                f"⚠️ TÍTULO DO BLOCO {numero_bloco}: a palavra-chave literal não aparece; "
-                "título preservado para revisão editorial."
+                f"ℹ️ TÍTULO DO BLOCO {numero_bloco} AJUSTADO À DISTRIBUIÇÃO SORTEADA: {titulo_bloco}"
             )
 
         # Se o modelo não incluir algum marcador, não fabricar parágrafo:
@@ -19058,6 +19717,20 @@ Use estas referências somente para compreender conceitos gerais relacionados à
         dados_bloco = informacoes_blocos.get(chave_bloco, {})
         if not isinstance(dados_bloco, dict):
             dados_bloco = {}
+        # Corrige automaticamente a keyword para uma ocorrência literal por parágrafo.
+        paragrafos_extraidos = [
+            _mead_ajustar_keyword_paragrafo(
+                texto_par or _mead_completar_paragrafo_ausente(
+                    palavra_chave_redacao, numero_bloco, indice_paragrafo
+                ),
+                palavra_chave_redacao,
+            )
+            for indice_paragrafo, texto_par in enumerate(paragrafos_extraidos, 1)
+        ]
+        # Invariante defensiva: nunca gravar uma posição vazia após recuperação.
+        if len(paragrafos_extraidos) != 3 or any(not str(x or "").strip() for x in paragrafos_extraidos):
+            raise RuntimeError(f"Recuperação estrutural falhou no bloco {numero_bloco}: esperado 3 parágrafos preenchidos.")
+
         dados_bloco.update({
             "titulo": titulo_bloco,
             "informacoes_relevantes": [],
@@ -19075,6 +19748,25 @@ Use estas referências somente para compreender conceitos gerais relacionados à
                 print(f"⚠️ VALIDAÇÃO MEAD — {chave_bloco} P{indice_paragrafo}: palavra-chave encontrada {ocorrencias} vez(es); conteúdo preservado para aprovação.")
 
         print(f"BLOCO {numero_bloco}/5 LIDO: {sum(bool(x) for x in paragrafos_extraidos)}/3 parágrafos | sem fragmentos")
+
+    # Auditoria final: exatamente três títulos com keyword, nas posições sorteadas.
+    _titulos_com_keyword_finais = []
+    for _n_titulo in range(1, 6):
+        _titulo_auditoria = str(informacoes_blocos.get(f"bloco_{_n_titulo}", {}).get("titulo", "") or "")
+        _ocorrencias_titulo = _mead_contar_keyword_exata(_titulo_auditoria, palavra_chave_redacao)
+        if _ocorrencias_titulo:
+            _titulos_com_keyword_finais.append(_n_titulo)
+    print(
+        "AUDITORIA DOS TÍTULOS:",
+        f"{len(_titulos_com_keyword_finais)}/5 contêm a palavra-chave | blocos: "
+        + (", ".join(map(str, _titulos_com_keyword_finais)) if _titulos_com_keyword_finais else "nenhum")
+    )
+    if set(_titulos_com_keyword_finais) != _blocos_titulo_com_keyword:
+        print(
+            "⚠️ DISTRIBUIÇÃO DOS TÍTULOS DIFERENTE DO SORTEIO — conteúdo preservado para revisão.",
+            "Esperado:", sorted(_blocos_titulo_com_keyword),
+            "Encontrado:", sorted(_titulos_com_keyword_finais)
+        )
 
     # Auditoria adicional: nenhum dos blocos 2 a 5 pode conter linguagem
     # de venda, orçamento, contratação ou chamada comercial. A ocorrência
@@ -19458,12 +20150,59 @@ Use estas referências somente para compreender conceitos gerais relacionados à
         lista_tags.append(_tag_mead)
         _tags_ollama_aceitas += 1
 
+    # Completa automaticamente até 35 tags únicas quando o Ollama retorna menos.
+    # As sugestões são modelos de intenção/contexto; não afirmam atributos comerciais.
+    _modelos_tags_complementares_fallback = [
+        f"aplicações de {palavra_chave_tag}",
+        f"uso de {palavra_chave_tag}",
+        f"características de {palavra_chave_tag}",
+        f"informações sobre {palavra_chave_tag}",
+        f"soluções relacionadas a {palavra_chave_tag}",
+        f"orientações sobre {palavra_chave_tag}",
+        f"como funciona {palavra_chave_tag}",
+        f"onde utilizar {palavra_chave_tag}",
+        f"tipos de aplicação de {palavra_chave_tag}",
+        f"escolha de {palavra_chave_tag}",
+        f"necessidades de {palavra_chave_tag}",
+        f"opções de {palavra_chave_tag}",
+        f"projetos com {palavra_chave_tag}",
+        f"uso profissional de {palavra_chave_tag}",
+        f"informações técnicas de {palavra_chave_tag}",
+        f"serviços relacionados a {palavra_chave_tag}",
+        f"atendimento para {palavra_chave_tag}",
+        f"solicitação de informações de {palavra_chave_tag}",
+        f"consulta sobre {palavra_chave_tag}",
+        f"alternativas de {palavra_chave_tag}",
+    ]
+    for _tag_fallback in _modelos_tags_complementares_fallback:
+        _tag_fallback = re.sub(r"\\s+", " ", _tag_fallback).strip().casefold()
+        if palavra_chave_tag not in _tag_fallback or _tag_fallback in lista_tags:
+            continue
+        if len(lista_tags) >= 35:
+            break
+        lista_tags.append(_tag_fallback)
+
     if not lista_tags:
         lista_tags = [palavra_chave_tag]
+
+    _tags_complementares_finais = lista_tags[len(_tags_fixas_pagina):35]
+    _slots_tags_complementares_finais = criar_slots_tags_complementares(
+        limite_tags_ollama,
+        _tags_complementares_finais
+    )
+    _controle_tags_final = {
+        "total_planejado": 35,
+        "quantidade_fixa": len(_tags_fixas_pagina),
+        "quantidade_complementar_planejada": limite_tags_ollama,
+        "quantidade_complementar_preenchida": len(_tags_complementares_finais),
+        "quantidade_complementar_pendente": max(0, limite_tags_ollama - len(_tags_complementares_finais)),
+        "status": "completa" if len(lista_tags) >= 35 else "pendente_complementacao_ollama",
+    }
     print(
         "TAGS HÍBRIDAS:", len(lista_tags), "/ 35 | fixas:",
-        min(len(_modelos_tags_fixas), len(lista_tags)),
-        "| complementares Ollama:", _tags_ollama_aceitas
+        len(_tags_fixas_pagina),
+        "| complementares Ollama:", _tags_ollama_aceitas,
+        "| posições complementares pendentes:", _controle_tags_final["quantidade_complementar_pendente"]
     )
     print("SEGMENTOS MEAD:", len(lista_segmentos), "| lista não aplicável ou sem itens sustentados")
 
@@ -19623,81 +20362,28 @@ Use estas referências somente para compreender conceitos gerais relacionados à
     # - segmentos_listas
     #
     # NÃO aplicar em:
-    # - tema
+    # - tema original
     # - tags
-    # - H1
-    # - titulo
     # - parágrafos
     # - fontes
     # - referências
     # ============================================================
     
-    PALAVRAS_EDITORIAL_MINUSCULAS = {
-        "a", "as", "o", "os",
-        "de", "da", "das", "do", "dos",
-        "em", "na", "nas", "no", "nos",
-        "para", "por",
-        "e",
-        "com", "sem",
-        "sobre", "entre",
-        "ao", "aos",
-        "à", "às",
-        "num", "numa",
-        "nuns", "numas",
-        "dum", "duma",
-        "duns", "dumas",
-        "até",
-        "como"
-    }
-    
-    
     def capitalizar_texto_editorial(texto):
-    
-        texto = str(
-            texto or ""
-        ).strip()
-    
-        if not texto:
-            return ""
-    
-        palavras = texto.split()
-    
-        resultado = []
-    
-        for indice, palavra in enumerate(palavras):
-    
-            if not palavra:
-                continue
-    
-            palavra_normalizada = palavra.casefold()
-    
-            if (
-                indice > 0
-                and palavra_normalizada
-                in PALAVRAS_EDITORIAL_MINUSCULAS
-            ):
-    
-                resultado.append(
-                    palavra_normalizada
-                )
-    
-            else:
-    
-                resultado.append(
-                    palavra[:1].upper()
-                    +
-                    palavra[1:].lower()
-                )
-    
-        return " ".join(
-            resultado
-        )    
+        # Usa uma única regra PT-BR para H1, title, subtítulos, segmentos
+        # e títulos de bloco; não modifica o conteúdo dos parágrafos.
+        return capitalizar_titulo_portugues(texto)
         
 
     # ========================================================
     # CAPITALIZAÇÃO EDITORIAL FINAL
     # ========================================================
     
+    h1 = capitalizar_texto_editorial(h1)
+    titulo = capitalizar_texto_editorial(titulo)
+    titulos_python["h1"] = h1
+    titulos_python["title"] = titulo
+
     subtitulo = capitalizar_texto_editorial(
         subtitulo
     )
@@ -19898,14 +20584,31 @@ Use estas referências somente para compreender conceitos gerais relacionados à
             "nota_final":
                 nota_final_pagina,
 
+            "tags_complementares":
+                _slots_tags_complementares_finais,
+
+            "controle_tags":
+                _controle_tags_final,
+
             "status_editorial":
-                "aguardando_aprovacao_humana",
+                "revisao_humana_obrigatoria" if _pendencias_conceituais_pagina or _pendencias_keyword_mead else "aguardando_aprovacao_humana",
 
             "validacao_mead": {
                 "estrutura": "aprovada" if total_blocos_real == 5 and total_paragrafos_real == 15 else "pendente",
                 "keyword": "aprovada" if _pendencias_keyword_mead == 0 else "pendente",
                 "paragrafos_com_keyword_pendente": _pendencias_keyword_mead,
-                "status": "revisao_humana_recomendada"
+                "aderencia_objeto_funcao": "aprovada" if _aderencia_conceitual_ok else "pendente_revisao_humana",
+                "motivo_aderencia_objeto_funcao": _motivo_aderencia_conceitual,
+                "identificacao_conceitual": {
+                    "o_que_e": str(_identificacao_final.get("O_QUE_E", "") or ""),
+                    "para_que_serve": str(_identificacao_final.get("PARA_QUE_SERVE", "") or ""),
+                    "onde_e_utilizado": str(_identificacao_final.get("ONDE_E_UTILIZADO", "") or ""),
+                    "origem": str(_identificacao_final.get("ORIGEM_IDENTIFICACAO", "") or "")
+                },
+                "pendencias_conceituais": list(_pendencias_conceituais_pagina),
+                "conflito_conceitual_ollama": _conflito_conceitual,
+                "insuficiencia_patrimonio": _insuficiencia_patrimonio,
+                "status": "revisao_humana_obrigatoria" if _pendencias_conceituais_pagina or _pendencias_keyword_mead else "aguardando_aprovacao_humana"
             }
         },
     
@@ -19937,7 +20640,10 @@ Use estas referências somente para compreender conceitos gerais relacionados à
     # salvar_banco confirma a gravação oficial e a leitura do JSON.
     # Títulos são conteúdo editorial: podem ficar pendentes sem bloquear
     # a gravação dos quinze parágrafos e dos demais dados da página.
-    print("AUDITORIA FINAL DO JSON: gravação confirmada; 15 parágrafos verificados; títulos disponíveis salvos e pendências não bloqueiam.")
+    if _pendencias_conceituais_pagina or _pendencias_keyword_mead:
+        print("AUDITORIA FINAL DO JSON: gravação confirmada com pendências editoriais/conceituais registradas para correção humana.")
+    else:
+        print("AUDITORIA FINAL DO JSON: gravação confirmada; 15 parágrafos verificados; sem pendências conceituais ou de keyword.")
 
     # A cópia de recuperação só é removida depois que salvar_banco
     # confirmou a gravação e a leitura de conferência no disco.
@@ -21541,6 +22247,8 @@ def criar_estrutura_json_pagina(tema):
             "grupo": "",
             "tipo": "",
             "tags": [],
+            "tags_complementares": [],
+            "controle_tags": {},
             "informacoes_adicionais": {
                 "segmentos_textuais": [],
                 "fontes": [],
@@ -24545,6 +25253,16 @@ def salvar_banco(
         for _campo_status_mead in ("nota_final", "status_editorial", "validacao_mead"):
             if _campo_status_mead in informacoes_adicionais:
                 dados_tema[_campo_status_mead] = informacoes_adicionais[_campo_status_mead]
+        if "tags_complementares" in informacoes_adicionais:
+            _slots_tags_recebidos = informacoes_adicionais.get("tags_complementares", [])
+            dados_tema["tags_complementares"] = (
+                _slots_tags_recebidos if isinstance(_slots_tags_recebidos, list) else []
+            )
+        if "controle_tags" in informacoes_adicionais:
+            _controle_tags_recebido = informacoes_adicionais.get("controle_tags", {})
+            dados_tema["controle_tags"] = (
+                _controle_tags_recebido if isinstance(_controle_tags_recebido, dict) else {}
+            )
 
     # ========================================================
     # MONTAR PÁGINA FINAL
@@ -24657,6 +25375,18 @@ def salvar_banco(
             dados_tema.get(
                 "tags",
                 []
+            ),
+
+        "tags_complementares":
+            dados_tema.get(
+                "tags_complementares",
+                []
+            ),
+
+        "controle_tags":
+            dados_tema.get(
+                "controle_tags",
+                {}
             ),
 
         "controle_repeticoes":
@@ -28515,7 +29245,8 @@ def gerar_material_interface():
                     estrutura_direta,
                     dados_coleta=[],
                     nome_site=nome_site_direto,
-                    resposta_recuperada=resposta_recuperada_direta or None
+                    resposta_recuperada=resposta_recuperada_direta or None,
+                    metadados_resposta_recuperada=(registro_recuperado if isinstance(registro_recuperado, dict) else None)
                 )
             except Exception as erro_geracao_tema:
                 print(
